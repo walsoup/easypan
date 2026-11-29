@@ -1,0 +1,772 @@
+package app.walsoup.easypan
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.VpnService
+import android.os.Build
+import android.os.Bundle
+import android.widget.Toast
+import android.net.Uri
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.walsoup.linen.Linen
+import com.walsoup.linen.LinenDimens
+import com.walsoup.linen.LinenTheme
+import com.walsoup.linen.RoundIconButton
+import com.walsoup.linen.ScreenMargin
+import java.util.Locale
+
+class MainActivity : ComponentActivity() {
+    private companion object {
+        const val LOGO_CHEVRON_1 = "M5.94 6.18L11.24 10.16L9.74 11.28L4.86 7.62L6.28 7.56Z"
+        const val LOGO_CHEVRON_2 = "M14.66 12.72L18.7 15.75V17.25L14.82 20.16L16.24 20.72L12.2 21L13.6 17.2L13.74 18.72L16.7 16.5L13.16 13.84Z"
+        const val LOGO_ARROW_1 = "M7.26 14.58L16.7 7.5L13.74 5.28L13.6 6.8L12.2 3L16.24 3.28L14.82 3.84L18.1 6.3A1.5 1.5 0 0 1 18.1 8.7L8.34 16.02Z"
+        const val LOGO_ARROW_2 = "M6.38 15.24L7.46 16.68L6.34 17.52A0.9 0.9 0 0 1 5.26 16.08Z"
+    }
+
+    private val pairedDevices = mutableStateListOf<BluetoothDevice>()
+    private var selectedMac by mutableStateOf<String?>(null)
+    private var showSettings by mutableStateOf(false)
+    private var theme by mutableStateOf(EasyPanPrefs.THEME_SYSTEM)
+    private var autoReconnectUi by mutableStateOf(true)
+    private var detailedNotifUi by mutableStateOf(true)
+
+    private val permsLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            refreshPairedDevices()
+        }
+
+    private val vpnLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            if (result.resultCode == RESULT_OK) {
+                launchVpnService()
+            }
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        ensurePermissions()
+        refreshPairedDevices()
+        refreshSettingsUi()
+        setContent {
+            val dark = when (theme) {
+                EasyPanPrefs.THEME_LIGHT -> false
+                EasyPanPrefs.THEME_DARK -> true
+                else -> isSystemInDarkTheme()
+            }
+            LinenTheme(darkTheme = dark, lightColors = EasyPanLightColors, darkColors = EasyPanDarkColors) {
+                // Match the status-bar icon tint to the active theme, not the system one.
+                val view = LocalView.current
+                SideEffect {
+                    WindowInsetsControllerCompat(window, view).isAppearanceLightStatusBars = !dark
+                }
+                BackHandler(enabled = showSettings) { showSettings = false }
+                if (showSettings) {
+                    SettingsScreen(
+                        theme = theme,
+                        onThemeChange = {
+                            theme = it
+                            EasyPanPrefs.setTheme(this, it)
+                        },
+                        autoReconnect = autoReconnectUi,
+                        onAutoReconnectChange = {
+                            autoReconnectUi = it
+                            EasyPanPrefs.setAutoReconnect(this, it)
+                        },
+                        detailedNotification = detailedNotifUi,
+                        onDetailedNotificationChange = {
+                            detailedNotifUi = it
+                            EasyPanPrefs.setDetailedNotification(this, it)
+                        },
+                        appVersion = appVersion(),
+                        onCopyLog = { copyLogToClipboard(EasyPanState.stats.value.logs) },
+                        onClearLog = { EasyPanState.clearLogs() },
+                        onOpenUrl = { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(it))) },
+                        onBack = { showSettings = false },
+                    )
+                } else {
+                    TetherScreen(onOpenSettings = {
+                        refreshSettingsUi()
+                        showSettings = true
+                    })
+                }
+            }
+        }
+    }
+
+    private fun refreshSettingsUi() {
+        theme = EasyPanPrefs.getTheme(this)
+        autoReconnectUi = EasyPanPrefs.autoReconnect(this)
+        detailedNotifUi = EasyPanPrefs.detailedNotification(this)
+    }
+
+    private fun appVersion(): String = try {
+        val pi = if (Build.VERSION.SDK_INT >= 33) {
+            packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0)
+        }
+        pi.versionName ?: "?"
+    } catch (_: Exception) {
+        "?"
+    }
+
+    private fun ensurePermissions() {
+        val needed = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= 31 &&
+            checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed += Manifest.permission.BLUETOOTH_CONNECT
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed += Manifest.permission.POST_NOTIFICATIONS
+        }
+        if (needed.isNotEmpty()) {
+            permsLauncher.launch(needed.toTypedArray())
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun refreshPairedDevices() {
+        val btMgr = getSystemService(BluetoothManager::class.java)
+        val adapter = btMgr?.adapter
+        if (adapter == null ||
+            (Build.VERSION.SDK_INT >= 31 &&
+                checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED)
+        ) {
+            pairedDevices.clear()
+            return
+        }
+        val bonded = adapter.bondedDevices?.toList().orEmpty()
+        pairedDevices.clear()
+        pairedDevices.addAll(bonded)
+        if (bonded.none { it.address.equals(selectedMac, ignoreCase = true) }) {
+            selectedMac = bonded.firstOrNull {
+                it.address.equals(EasyPanProtocol.DEFAULT_HOST_MAC, ignoreCase = true)
+            }?.address ?: bonded.firstOrNull()?.address
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun launchVpnService() {
+        val device = pairedDevices.firstOrNull {
+            it.address.equals(selectedMac, ignoreCase = true)
+        }
+        val intent = Intent(this, EasyPanVpnService::class.java).apply {
+            action = EasyPanVpnService.ACTION_START
+            putExtra(EasyPanVpnService.EXTRA_HOST_MAC, device?.address ?: EasyPanProtocol.DEFAULT_HOST_MAC)
+            putExtra(EasyPanVpnService.EXTRA_HOST_NAME, device?.name ?: "laptop")
+        }
+        startForegroundService(intent)
+    }
+
+    private fun onToggleClick(running: Boolean) {
+        if (running) {
+            startService(Intent(this, EasyPanVpnService::class.java).apply {
+                action = EasyPanVpnService.ACTION_STOP
+            })
+            return
+        }
+        val prep = VpnService.prepare(this)
+        if (prep != null) {
+            vpnLauncher.launch(prep)
+        } else {
+            launchVpnService()
+        }
+    }
+
+    @Composable
+    private fun TetherScreen(onOpenSettings: () -> Unit) {
+        val s by EasyPanState.stats.collectAsStateWithLifecycle()
+        var showFullLog by remember { mutableStateOf(false) }
+        var peerMenuOpen by remember { mutableStateOf(false) }
+        val selected = pairedDevices.firstOrNull {
+            it.address.equals(selectedMac, ignoreCase = true)
+        }
+        // While the tunnel runs the peer is fixed, so selectedMac is the live one.
+        val peerName = when {
+            s.running && s.hostName.isNotEmpty() -> s.hostName
+            selected != null -> selected.name ?: selected.address
+            else -> "No peer selected"
+        }
+        val peerMac = selectedMac ?: EasyPanProtocol.DEFAULT_HOST_MAC
+
+        Column(
+            Modifier
+                .fillMaxSize()
+                .background(Linen.colors.bg)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(start = ScreenMargin, end = ScreenMargin, top = 12.dp, bottom = 16.dp),
+        ) {
+            val c = Linen.colors
+            val connectingTop = s.running && !s.connected
+            val liveTop = if (c.isDark) EasyPanLiveDark else EasyPanLiveLight
+            val (statusColorTop, statusWordTop) = when {
+                s.connected -> liveTop to "Connected"
+                connectingTop -> c.textSecondary to "Connecting"
+                else -> c.muted to "Disconnected"
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AnimatedLogoTile(connected = s.connected, connecting = connectingTop)
+                Spacer(Modifier.width(12.dp))
+                Text(statusWordTop, style = Linen.type.label, color = statusColorTop, maxLines = 1)
+                Spacer(Modifier.weight(1f))
+                RoundIconButton(
+                    icon = Icons.Filled.Settings,
+                    contentDescription = "Settings",
+                    onClick = onOpenSettings,
+                    size = 40.dp,
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+            StatusHeader(
+                stats = s,
+                peerName = peerName,
+                peerMac = peerMac,
+                peerMenuOpen = peerMenuOpen,
+                onPeerMenuChange = { peerMenuOpen = it },
+            )
+            Spacer(Modifier.height(16.dp))
+            TelemetryCard(s)
+            Spacer(Modifier.height(16.dp))
+            LogPanel(
+                logs = s.logs,
+                onCopy = { copyLogToClipboard(s.logs) },
+                onExpand = { showFullLog = true },
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.height(12.dp))
+            BottomActionButton(running = s.running, onClick = { onToggleClick(s.running) })
+        }
+        if (showFullLog) {
+            FullLogDialog(
+                logs = s.logs,
+                onCopy = { copyLogToClipboard(s.logs) },
+                onDismiss = { showFullLog = false },
+            )
+        }
+    }
+
+    /**
+     * Alive logo: static glyph when settled (arrow green iff connected),
+     * PathMeasure ribbon animation while connecting.
+     */
+    @Composable
+    private fun AnimatedLogoTile(connected: Boolean, connecting: Boolean) {
+        val c = Linen.colors
+        val live = if (c.isDark) EasyPanLiveDark else EasyPanLiveLight
+        if (connecting) {
+            ConnectingIcon(
+                size = 56.dp,
+                hostColor = c.text,
+                tunnelColor = live,
+            )
+            return
+        }
+        val arrow = if (connected) live else c.rec
+        val glyph = remember(c.text, arrow) {
+            ImageVector.Builder(
+                name = "easypan",
+                defaultWidth = 24.dp,
+                defaultHeight = 24.dp,
+                viewportWidth = 24f,
+                viewportHeight = 24f,
+            ).apply {
+                listOf(LOGO_CHEVRON_1, LOGO_CHEVRON_2).forEach { d ->
+                    addPath(PathParser().parsePathString(d).toNodes(), fill = SolidColor(c.text))
+                }
+                listOf(LOGO_ARROW_1, LOGO_ARROW_2).forEach { d ->
+                    addPath(PathParser().parsePathString(d).toNodes(), fill = SolidColor(arrow))
+                }
+            }.build()
+        }
+        Image(glyph, contentDescription = "EasyPan", modifier = Modifier.size(56.dp))
+    }
+
+    /** Open header: peer name, metadata sub-row. No box. */
+    @Composable
+    private fun StatusHeader(
+        stats: EasyPanStats,
+        peerName: String,
+        peerMac: String,
+        peerMenuOpen: Boolean,
+        onPeerMenuChange: (Boolean) -> Unit,
+    ) {
+        val c = Linen.colors
+        Column(Modifier.fillMaxWidth()) {
+            Text(
+                peerName,
+                style = Linen.type.title,
+                color = c.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                if (stats.running) "$peerMac · ${EasyPanVpnService.VPN_CLIENT_IP}" else peerMac,
+                style = Linen.type.monoTiny,
+                color = c.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (stats.running && !stats.connected) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    stats.statusText,
+                    style = Linen.type.bodySecondary,
+                    color = c.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (!stats.running) {
+                Spacer(Modifier.height(10.dp))
+                if (pairedDevices.isEmpty()) {
+                    Text(
+                        "No paired peers. Pair one in Bluetooth settings first.",
+                        style = Linen.type.caption,
+                        color = c.muted,
+                    )
+                } else {
+                    Box {
+                        MiniChip("Change peer", onClick = { onPeerMenuChange(true) })
+                        DropdownMenu(
+                            expanded = peerMenuOpen,
+                            onDismissRequest = { onPeerMenuChange(false) },
+                        ) {
+                            pairedDevices.forEach { device ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(
+                                                device.name ?: device.address,
+                                                style = Linen.type.body,
+                                            )
+                                            Text(
+                                                device.address,
+                                                style = Linen.type.monoTiny,
+                                                color = c.muted,
+                                            )
+                                        }
+                                    },
+                                    onClick = {
+                                        selectedMac = device.address
+                                        onPeerMenuChange(false)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** One tonal surface, 2x2 cells split by hairlines. No per-stat boxes. */
+    @Composable
+    private fun TelemetryCard(s: EasyPanStats) {
+        val c = Linen.colors
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(LinenDimens.CardRadius))
+                .background(c.surface),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Min),
+            ) {
+                MetricCell(
+                    label = "BT RTT",
+                    number = if (s.rttMs >= 0) "${s.rttMs}" else "—",
+                    unit = if (s.rttMs >= 0) "ms" else "",
+                    modifier = Modifier.weight(1f),
+                )
+                VDivider()
+                MetricCell(
+                    label = "TCP streams",
+                    number = "${s.activeStreams}",
+                    unit = "",
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            HDivider()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Min),
+            ) {
+                MetricCell(
+                    label = "DNS cache",
+                    number = "${s.dnsHits}",
+                    unit = "hits",
+                    modifier = Modifier.weight(1f),
+                )
+                VDivider()
+                TransferCell(s.txBytes, s.rxBytes, Modifier.weight(1f))
+            }
+        }
+    }
+
+    @Composable
+    private fun RowScope.VDivider() {
+        Box(
+            Modifier
+                .width(1.dp)
+                .fillMaxHeight()
+                .background(Linen.colors.hairline),
+        )
+    }
+
+    @Composable
+    private fun HDivider() {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(Linen.colors.hairline),
+        )
+    }
+
+    @Composable
+    private fun MetricCell(label: String, number: String, unit: String, modifier: Modifier = Modifier) {
+        Column(modifier.padding(14.dp)) {
+            Text(label, style = Linen.type.overline, color = Linen.colors.muted, maxLines = 1)
+            Spacer(Modifier.height(6.dp))
+            MetricValue(number, unit, Linen.type.monoDock)
+        }
+    }
+
+    @Composable
+    private fun TransferCell(txBytes: Long, rxBytes: Long, modifier: Modifier = Modifier) {
+        val (txNum, txUnit) = formatBytesSplit(txBytes)
+        val (rxNum, rxUnit) = formatBytesSplit(rxBytes)
+        Column(modifier.padding(14.dp)) {
+            Text("Transfer", style = Linen.type.overline, color = Linen.colors.muted, maxLines = 1)
+            Spacer(Modifier.height(6.dp))
+            Row {
+                Text("↑ ", style = Linen.type.monoSmall, color = Linen.colors.muted)
+                MetricValue(txNum, txUnit, Linen.type.monoSmall)
+            }
+            Spacer(Modifier.height(2.dp))
+            Row {
+                Text("↓ ", style = Linen.type.monoSmall, color = Linen.colors.muted)
+                MetricValue(rxNum, rxUnit, Linen.type.monoSmall)
+            }
+        }
+    }
+
+    /** Bright number, quiet unit on the same baseline. */
+    @Composable
+    private fun MetricValue(number: String, unit: String, style: androidx.compose.ui.text.TextStyle) {
+        Row {
+            Text(
+                number,
+                style = style,
+                color = Linen.colors.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (unit.isNotEmpty()) {
+                Text(
+                    unit,
+                    style = Linen.type.monoTiny,
+                    color = Linen.colors.muted,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .alignByBaseline()
+                        .padding(start = 5.dp),
+                )
+            }
+        }
+    }
+
+    /** Log well: fills leftover space so the button sits at the bottom without a gap. */
+    @Composable
+    private fun LogPanel(
+        logs: List<String>,
+        onCopy: () -> Unit,
+        onExpand: () -> Unit,
+        modifier: Modifier = Modifier,
+    ) {
+        val c = Linen.colors
+        val listState = rememberLazyListState()
+        LaunchedEffect(logs.size) {
+            val lastIndex = logs.size - 1
+            if (lastIndex < 0) return@LaunchedEffect
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index
+            if (lastVisible == null || lastIndex - lastVisible <= 2) {
+                listState.scrollToItem(lastIndex)
+            }
+        }
+        Column(modifier) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    "Live log",
+                    style = Linen.type.overline,
+                    color = c.muted,
+                    modifier = Modifier.weight(1f),
+                )
+                MiniChip("Copy", onClick = onCopy)
+                MiniChip("Expand", onClick = onExpand)
+            }
+            Spacer(Modifier.height(6.dp))
+            val shape = RoundedCornerShape(LinenDimens.CardRadius)
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .clip(shape)
+                    .background(c.surface)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                if (logs.isEmpty()) {
+                    Text(
+                        "Ready. Tap Connect to start the tunnel.",
+                        style = Linen.type.caption,
+                        color = c.textSecondary,
+                    )
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        items(logs.size) { i -> LogLine(logs[i]) }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Two-column log row: every HH:mm:ss stamp is already identical width in
+     * monospace, so no fixed gutter — it would break under font scaling.
+     */
+    @Composable
+    private fun LogLine(line: String) {
+        val (timestamp, message) = splitLogLine(line)
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+                timestamp ?: "",
+                style = Linen.type.monoDense,
+                color = Linen.colors.muted,
+                maxLines = 1,
+                softWrap = false,
+            )
+            Text(
+                message,
+                style = Linen.type.monoDense,
+                color = logTint(message),
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+
+    /** Green for connects, coral for drops and errors, gray for everything else. */
+    @Composable
+    private fun logTint(message: String): androidx.compose.ui.graphics.Color {
+        val c = Linen.colors
+        val m = message.lowercase(Locale.US)
+        return when {
+            m.contains("disconnect") || m.contains("failed") || m.contains("error") ||
+                m.contains("reset") || m.contains("watchdog") -> c.rec
+            m.contains("connect") -> if (c.isDark) EasyPanLiveDark else EasyPanLiveLight
+            else -> c.textSecondary
+        }
+    }
+
+    @Composable
+    private fun FullLogDialog(logs: List<String>, onCopy: () -> Unit, onDismiss: () -> Unit) {
+        val c = Linen.colors
+        val listState = rememberLazyListState()
+        LaunchedEffect(logs.size) {
+            val lastIndex = logs.size - 1
+            if (lastIndex < 0) return@LaunchedEffect
+            // Follow the tail only when the user is already near it (or the
+            // list hasn't laid out yet, i.e. just opened) — never yank them
+            // away from a line they're reading mid-scroll.
+            val visible = listState.layoutInfo.visibleItemsInfo
+            val lastVisible = visible.lastOrNull()?.index
+            if (lastVisible == null || lastIndex - lastVisible <= 2) {
+                listState.scrollToItem(lastIndex)
+            }
+        }
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            val shape = RoundedCornerShape(LinenDimens.CardRadius)
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .clip(shape)
+                    .background(c.surface)
+                    .padding(16.dp),
+            ) {
+                Column {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            "Tunnel log",
+                            style = Linen.type.title,
+                            color = c.text,
+                            modifier = Modifier.weight(1f),
+                        )
+                        MiniChip("Copy", onClick = onCopy)
+                        MiniChip("Close", onClick = onDismiss)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    LazyColumn(
+                        state = listState,
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier.heightIn(max = 400.dp),
+                    ) {
+                        items(logs.size) { i -> LogLine(logs[i]) }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Small tonal chip for header actions. Tactile, no floating text links. */
+    @Composable
+    private fun MiniChip(label: String, onClick: () -> Unit) {
+        val c = Linen.colors
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(LinenDimens.PillRadius))
+                .background(c.container)
+                .clickable(role = Role.Button, onClick = onClick)
+                .padding(horizontal = 12.dp, vertical = 7.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(label, style = Linen.type.label, color = c.primary, maxLines = 1)
+        }
+    }
+
+    /**
+     * Bottom-anchored action: solid sage for Connect, solid tonal red for
+     * Disconnect. Native pill, no outline.
+     */
+    @Composable
+    private fun BottomActionButton(running: Boolean, onClick: () -> Unit) {
+        val c = Linen.colors
+        Button(
+            onClick = onClick,
+            shape = RoundedCornerShape(LinenDimens.ButtonRadius),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (running) c.recSoft else c.primary,
+                contentColor = if (running) c.rec else c.onPrimary,
+            ),
+            contentPadding = PaddingValues(horizontal = 18.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(LinenDimens.ButtonHeight),
+        ) {
+            Text(
+                if (running) "Disconnect" else "Connect",
+                style = Linen.type.label,
+                maxLines = 1,
+            )
+        }
+    }
+
+    private fun copyLogToClipboard(logs: List<String>) {
+        val cm = getSystemService(ClipboardManager::class.java)
+        cm.setPrimaryClip(ClipData.newPlainText("easypan log", logs.joinToString("\n")))
+        Toast.makeText(this, "Log copied", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun splitLogLine(line: String): Pair<String?, String> {
+        if (line.startsWith("[")) {
+            val end = line.indexOf(']')
+            if (end in 1..16) {
+                return line.substring(1, end) to line.substring(end + 1).trimStart()
+            }
+        }
+        return null to line
+    }
+
+    private fun formatBytesSplit(b: Long): Pair<String, String> = when {
+        b >= 1_048_576 -> String.format(Locale.US, "%.1f", b / 1_048_576.0) to "MB"
+        b >= 1024 -> String.format(Locale.US, "%.1f", b / 1024.0) to "KB"
+        else -> "$b" to "B"
+    }
+}

@@ -1,0 +1,628 @@
+package app.walsoup.easypan
+
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothSocket
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.VpnService
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import java.io.DataInputStream
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import androidx.compose.ui.graphics.toArgb
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+data class EasyPanStats(
+    val running: Boolean = false,
+    val connected: Boolean = false,
+    val statusText: String = "Disconnected",
+    val hostName: String = "",
+    val rttMs: Long = -1,
+    val activeStreams: Int = 0,
+    val dnsHits: Long = 0,
+    val txBytes: Long = 0,
+    val rxBytes: Long = 0,
+    val savedBytes: Long = 0,
+    val logs: List<String> = emptyList()
+)
+
+object EasyPanState {
+    private val _stats = MutableStateFlow(EasyPanStats())
+    val stats: StateFlow<EasyPanStats> = _stats
+    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    fun update(block: (EasyPanStats) -> EasyPanStats) {
+        _stats.value = block(_stats.value)
+    }
+
+    fun log(msg: String) {
+        val line = "[${timeFmt.format(Date())}] $msg"
+        _stats.value = _stats.value.let { cur ->
+            val next = (cur.logs + line).takeLast(40)
+            cur.copy(logs = next)
+        }
+    }
+
+    fun clearLogs() {
+        _stats.value = _stats.value.copy(logs = emptyList())
+    }
+}
+
+class EasyPanVpnService : VpnService() {
+    companion object {
+        const val ACTION_START = "app.walsoup.easypan.START"
+        const val ACTION_STOP = "app.walsoup.easypan.STOP"
+        const val EXTRA_HOST_MAC = "host_mac"
+        const val EXTRA_HOST_NAME = "host_name"
+
+        private const val CHANNEL_ID = "easypan_tunnel"
+        private const val NOTIF_ID = 2001
+
+        /** No PONG for this long means the RFCOMM link is half-dead: force a reconnect. */
+        private const val WATCHDOG_TIMEOUT_MS = 20_000L
+        private const val PING_ACTIVE_MS = 1_500L
+        private const val PING_IDLE_MS = 5_000L
+
+        const val VPN_CLIENT_IP = "10.200.0.2"
+        const val VPN_MTU = 1420
+        private const val VPN_DNS_IP = "10.200.0.1"
+        private val VPN_CLIENT_IP_INT = (10 shl 24) or (200 shl 16) or 2
+        private val VPN_DNS_IP_INT = (10 shl 24) or (200 shl 16) or 1
+    }
+
+    private val running = AtomicBoolean(false)
+    private var vpnInterface: ParcelFileDescriptor? = null
+    private var btSocket: BluetoothSocket? = null
+    private var workerThread: Thread? = null
+    private var hostMac: String = EasyPanProtocol.DEFAULT_HOST_MAC
+    private var hostName: String = "laptop"
+
+    private val tunWriteLock = Any()
+    private val lastTrafficMs = AtomicLong(0L)
+    private val rxBytes = AtomicLong(0L)
+    private val dnsOriginalServer = ConcurrentHashMap<Int, Int>()
+
+    // Live session handles read by the single TUN reader thread (see runReconnectLoop).
+    @Volatile
+    private var currentTcpMgr: TcpFlowManager? = null
+
+    @Volatile
+    private var currentWriter: PriorityFrameWriter? = null
+    private var tunReaderThread: Thread? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopTunnel()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            else -> {
+                hostMac = intent?.getStringExtra(EXTRA_HOST_MAC) ?: EasyPanProtocol.DEFAULT_HOST_MAC
+                hostName = intent?.getStringExtra(EXTRA_HOST_NAME) ?: hostMac
+                startTunnel()
+                return START_STICKY
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        stopTunnel()
+        super.onDestroy()
+    }
+
+    override fun onRevoke() {
+        stopTunnel()
+        stopSelf()
+        super.onRevoke()
+    }
+
+    private fun ensureNotificationChannel() {
+        val nm = getSystemService(NotificationManager::class.java)
+        val ch = NotificationChannel(
+            CHANNEL_ID,
+            "EasyPan Tunnel",
+            NotificationManager.IMPORTANCE_LOW
+        )
+        nm.createNotificationChannel(ch)
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this, 0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopIntent = PendingIntent.getService(
+            this, 1,
+            Intent(this, EasyPanVpnService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        return Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle("EasyPan")
+            .setContentText(text)
+            .setColor(EasyPanBlue.toArgb())
+            .setSmallIcon(R.drawable.ic_pan2_notif)
+            .setContentIntent(openIntent)
+            .addAction(Notification.Action.Builder(null, "Disconnect", stopIntent).build())
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun updateNotification(text: String) {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(NOTIF_ID, buildNotification(text))
+    }
+
+    @Volatile
+    private var autoReconnect = true
+
+    @Volatile
+    private var detailedNotif = true
+
+    private fun startTunnel() {
+        if (!running.compareAndSet(false, true)) return
+
+        autoReconnect = EasyPanPrefs.autoReconnect(this)
+        detailedNotif = EasyPanPrefs.detailedNotification(this)
+        ensureNotificationChannel()
+        val notif = buildNotification("Connecting to $hostName...")
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+
+        val tun = try {
+            Builder()
+                .setSession("EasyPan")
+                .addAddress(VPN_CLIENT_IP, 24)
+                .addRoute("0.0.0.0", 0)
+                .addDnsServer(VPN_DNS_IP)
+                .setMtu(VPN_MTU)
+                .setMetered(false)
+                .apply {
+                    try {
+                        addDisallowedApplication(packageName)
+                    } catch (_: Exception) {
+                    }
+                }
+                .establish()
+        } catch (e: Exception) {
+            EasyPanState.log("VPN establish failed: ${e.message}")
+            null
+        }
+
+        if (tun == null) {
+            running.set(false)
+            EasyPanState.update { it.copy(running = false, connected = false, statusText = "VPN permission failed") }
+            stopSelf()
+            return
+        }
+
+        vpnInterface = tun
+        EasyPanState.update {
+            it.copy(
+                running = true,
+                connected = false,
+                hostName = hostName,
+                statusText = "Connecting to $hostName..."
+            )
+        }
+        EasyPanState.log("VPN TUN up ($VPN_CLIENT_IP, MTU $VPN_MTU). Connecting Bluetooth...")
+
+        workerThread = Thread({ runReconnectLoop(tun) }, "easypan-main").apply { start() }
+    }
+
+    private fun stopTunnel() {
+        running.set(false)
+        currentTcpMgr = null
+        currentWriter = null
+        try {
+            btSocket?.close()
+        } catch (_: Exception) {
+        }
+        btSocket = null
+        try {
+            vpnInterface?.close()
+        } catch (_: Exception) {
+        }
+        vpnInterface = null
+        workerThread?.interrupt()
+        workerThread = null
+        EasyPanState.update {
+            it.copy(
+                running = false,
+                connected = false,
+                statusText = "Disconnected",
+                rttMs = -1,
+                activeStreams = 0
+            )
+        }
+        EasyPanState.log("Disconnected.")
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun connectRfcomm(): BluetoothSocket {
+        val btMgr = getSystemService(BluetoothManager::class.java)
+        val adapter: BluetoothAdapter = btMgr.adapter
+            ?: throw IllegalStateException("Bluetooth adapter unavailable")
+        if (!adapter.isEnabled) {
+            throw IllegalStateException("Bluetooth is turned off")
+        }
+        // An active inquiry steals baseband slots and makes connect() fail with
+        // "read failed, socket might closed" — always cancel discovery first.
+        try {
+            if (adapter.isDiscovering) adapter.cancelDiscovery()
+        } catch (_: Exception) {
+        }
+        val device = adapter.getRemoteDevice(hostMac)
+        val errors = mutableListOf<String>()
+
+        // Attempts 1-2: SDP-based secure then insecure socket. Every failed
+        // socket is closed: a leaked half-open socket can complete a stale
+        // connection later, and the server would kill the good session for it.
+        val factories = listOf(
+            "secure" to { device.createRfcommSocketToServiceRecord(EasyPanProtocol.SERVICE_UUID) },
+            "insecure" to { device.createInsecureRfcommSocketToServiceRecord(EasyPanProtocol.SERVICE_UUID) },
+        )
+        for ((name, make) in factories) {
+            var s: BluetoothSocket? = null
+            try {
+                s = make()
+                s.connect()
+                if (errors.isNotEmpty()) EasyPanState.log("RFCOMM $name fallback worked.")
+                return s
+            } catch (e: Exception) {
+                errors += "$name: ${e.message}"
+                EasyPanState.log("RFCOMM $name failed (${e.message}), trying next...")
+                try {
+                    s?.close()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        // Attempt 3: direct-channel socket bypassing SDP entirely. This is the
+        // well-known workaround for stacks stuck returning "read failed" on
+        // ServiceRecord lookups; the server always listens on this channel.
+        var s: BluetoothSocket? = null
+        try {
+            val m = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
+            s = m.invoke(device, EasyPanProtocol.RFCOMM_CHANNEL) as BluetoothSocket
+            s.connect()
+            EasyPanState.log("RFCOMM direct-channel fallback worked.")
+            return s
+        } catch (e: Exception) {
+            errors += "ch${EasyPanProtocol.RFCOMM_CHANNEL}: ${(e.cause ?: e).message}"
+            try {
+                s?.close()
+            } catch (_: Exception) {
+            }
+        }
+        throw IllegalStateException("RFCOMM connect failed (${errors.joinToString("; ")})")
+    }
+
+    private fun runReconnectLoop(tun: ParcelFileDescriptor) {
+        // One TUN reader for the whole tunnel lifetime. Creating a new reader per
+        // Bluetooth session left the old thread blocked in read() on the same fd,
+        // where it stole and blackholed a packet after every reconnect.
+        val tunIn = FileInputStream(tun.fileDescriptor)
+        val tunOut = FileOutputStream(tun.fileDescriptor)
+        val writeTun: (ByteArray) -> Unit = { pkt ->
+            synchronized(tunWriteLock) {
+                try {
+                    tunOut.write(pkt)
+                } catch (_: Exception) {
+                }
+            }
+        }
+        startTunReader(tunIn)
+
+        var backoffMs = 1000L
+        while (running.get()) {
+            try {
+                EasyPanState.update { it.copy(connected = false, statusText = "Connecting to $hostName...") }
+                updateNotification("Connecting to $hostName...")
+
+                val sock = connectRfcomm()
+                btSocket = sock
+                backoffMs = 1000L
+
+                EasyPanState.log("RFCOMM connected to $hostName!")
+                EasyPanState.update { it.copy(connected = true, statusText = "Connected") }
+                updateNotification("Connected to $hostName")
+
+                runSession(sock, writeTun)
+                // Session dropped: give both Bluetooth stacks a beat to tear the
+                // old RFCOMM channel down before reconnecting, or the next
+                // connect() grabs a dead channel ("read failed") or a
+                // dead-on-arrival socket that dies with 0 bytes.
+                if (!running.get()) break
+                if (!autoReconnect) {
+                    EasyPanState.log("Link dropped and auto-reconnect is off; stopping.")
+                    stopTunnel()
+                    stopSelf()
+                    break
+                }
+                try {
+                    Thread.sleep(600)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            } catch (e: Exception) {
+                if (!running.get()) break
+                if (!autoReconnect) {
+                    EasyPanState.log("Link error and auto-reconnect is off; stopping.")
+                    stopTunnel()
+                    stopSelf()
+                    break
+                }
+                EasyPanState.log("Link error: ${e.message ?: "disconnected"}. Retrying in ${backoffMs / 1000}s...")
+                EasyPanState.update { it.copy(connected = false, statusText = "Reconnecting...", rttMs = -1) }
+                updateNotification("Reconnecting to $hostName...")
+                try {
+                    btSocket?.close()
+                } catch (_: Exception) {
+                }
+                btSocket = null
+                try {
+                    Thread.sleep(backoffMs)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                backoffMs = minOf(backoffMs * 2, 5000L)
+            }
+        }
+    }
+
+    /** Single lifetime TUN reader: dispatches to whichever Bluetooth session is live. */
+    private fun startTunReader(tunIn: FileInputStream) {
+        tunReaderThread = Thread({
+            val buf = ByteArray(4096)
+            try {
+                while (running.get()) {
+                    val len = tunIn.read(buf)
+                    if (len < 0) {
+                        EasyPanState.log("TUN EOF (len=$len)")
+                        break
+                    }
+                    if (len == 0) {
+                        Thread.sleep(2)
+                        continue
+                    }
+                    if (len < 20) continue
+                    val version = (buf[0].toInt() ushr 4) and 0x0F
+                    if (version != 4) continue // IPv4 only
+
+                    val ihl = (buf[0].toInt() and 0x0F) * 4
+                    if (ihl < 20 || len < ihl) continue
+                    val proto = buf[9].toInt() and 0xFF
+                    val srcIp = IpPacketUtils.bytesToIp(buf, 12)
+                    val dstIp = IpPacketUtils.bytesToIp(buf, 16)
+
+                    when (proto) {
+                        IpPacketUtils.PROTO_TCP -> {
+                            // No live session: drop; the kernel retransmits and the
+                            // retransmit lands in the next session.
+                            currentTcpMgr?.handleTunTcpPacket(buf, ihl, len, srcIp, dstIp)
+                        }
+                        IpPacketUtils.PROTO_UDP -> {
+                            val writer = currentWriter
+                            if (writer != null && len >= ihl + 8) {
+                                val srcPort = ((buf[ihl].toInt() and 0xFF) shl 8) or (buf[ihl + 1].toInt() and 0xFF)
+                                val dstPort = ((buf[ihl + 2].toInt() and 0xFF) shl 8) or (buf[ihl + 3].toInt() and 0xFF)
+                                val payloadOffset = ihl + 8
+                                val payloadLen = len - payloadOffset
+                                if (payloadLen > 0) {
+                                    lastTrafficMs.set(System.currentTimeMillis())
+                                    if (dstPort == 53) {
+                                        dnsOriginalServer[srcPort] = dstIp
+                                        val p = ByteArray(2 + payloadLen)
+                                        p[0] = ((srcPort ushr 8) and 0xFF).toByte()
+                                        p[1] = (srcPort and 0xFF).toByte()
+                                        System.arraycopy(buf, payloadOffset, p, 2, payloadLen)
+                                        writer.enqueue(EasyPanProtocol.TYPE_DNS_REQ, 0, p, forcedTier = 0)
+                                    } else {
+                                        val p = ByteArray(8 + payloadLen)
+                                        val bb = ByteBuffer.wrap(p)
+                                        bb.putInt(dstIp)
+                                        bb.putShort(dstPort.toShort())
+                                        bb.putShort(srcPort.toShort())
+                                        System.arraycopy(buf, payloadOffset, p, 8, payloadLen)
+                                        writer.enqueue(EasyPanProtocol.TYPE_UDP_DATA, 0, p)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                if (running.get()) {
+                    EasyPanState.log("TUN reader error: ${e.javaClass.simpleName}: ${e.message}")
+                }
+            } finally {
+                // The TUN is the tunnel: if its reader dies, nothing can reach the
+                // phone's apps. Tear down instead of looking connected forever.
+                if (running.get()) {
+                    EasyPanState.log("TUN reader died; stopping tunnel.")
+                    stopTunnel()
+                    stopSelf()
+                }
+            }
+        }, "easypan-tun-rx").apply { start() }
+    }
+
+    private fun runSession(sock: BluetoothSocket, writeTun: (ByteArray) -> Unit) {
+        val btIn = DataInputStream(sock.inputStream)
+        val writer = PriorityFrameWriter(sock.outputStream)
+        val sessionAlive = AtomicBoolean(true)
+        val lastPongMs = AtomicLong(System.currentTimeMillis())
+
+        fun killSession(reason: String) {
+            if (sessionAlive.compareAndSet(true, false)) {
+                EasyPanState.log(reason)
+                writer.close()
+                try {
+                    sock.close()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        writer.onFailure = { e ->
+            killSession("Bluetooth writer failed (${e.message}); forcing reconnect.")
+        }
+        currentWriter = writer
+
+        val tcpMgr = TcpFlowManager(
+            sendFrame = { type, streamId, payload, allowCompress ->
+                lastTrafficMs.set(System.currentTimeMillis())
+                writer.enqueue(type, streamId, payload, allowCompress = allowCompress)
+            },
+            writeTun = writeTun
+        )
+
+        val writerThread = Thread({ writer.runLoop() }, "easypan-bt-tx").apply { start() }
+
+        currentTcpMgr = tcpMgr
+
+        // Adaptive anti-sniff keepalive + liveness watchdog + stats publisher.
+        // BluetoothSocket has no read timeout, so the watchdog is what rescues a
+        // half-dead link: no PONG within WATCHDOG_TIMEOUT_MS closes the socket,
+        // which unblocks the reader thread and triggers the reconnect loop.
+        val pingThread = Thread({
+            var lastPingMs = 0L
+            while (running.get() && sessionAlive.get()) {
+                try {
+                    Thread.sleep(1000)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                val now = System.currentTimeMillis()
+                if (now - lastPongMs.get() > WATCHDOG_TIMEOUT_MS) {
+                    killSession(
+                        "Watchdog: no PONG for ${(now - lastPongMs.get()) / 1000}s; " +
+                            "link looks dead, forcing reconnect."
+                    )
+                    break
+                }
+                val activeRecently = (now - lastTrafficMs.get()) < 15_000L
+                val interval = if (activeRecently) PING_ACTIVE_MS else PING_IDLE_MS
+                if (now - lastPingMs >= interval) {
+                    lastPingMs = now
+                    val p = ByteBuffer.allocate(8).putLong(now).array()
+                    writer.enqueue(EasyPanProtocol.TYPE_PING, 0, p, forcedTier = 0)
+                }
+                tcpMgr.cleanupIdle()
+                EasyPanState.update {
+                    it.copy(
+                        activeStreams = tcpMgr.activeCount,
+                        txBytes = writer.txBytes.get(),
+                        rxBytes = rxBytes.get(),
+                        savedBytes = writer.savedBytes.get()
+                    )
+                }
+            }
+        }, "easypan-ping").apply { start() }
+
+        // Current thread: Read frames from Bluetooth RFCOMM -> inject into TUN
+        try {
+            while (running.get() && sessionAlive.get()) {
+                val frame = EasyPanProtocol.readFrame(btIn)
+                rxBytes.addAndGet((EasyPanProtocol.HEADER_SIZE + frame.payload.size).toLong())
+                when (frame.type) {
+                    EasyPanProtocol.TYPE_TCP_DATA -> {
+                        tcpMgr.handleRemoteData(frame.streamId, frame.payload)
+                    }
+                    EasyPanProtocol.TYPE_TCP_CLOSE -> {
+                        tcpMgr.handleRemoteClose(frame.streamId, reset = false)
+                    }
+                    EasyPanProtocol.TYPE_TCP_RESET -> {
+                        tcpMgr.handleRemoteClose(frame.streamId, reset = true)
+                    }
+                    EasyPanProtocol.TYPE_DNS_RESP -> {
+                        if (frame.payload.size > 2) {
+                            val srcPort = ((frame.payload[0].toInt() and 0xFF) shl 8) or (frame.payload[1].toInt() and 0xFF)
+                            val dnsResp = frame.payload.copyOfRange(2, frame.payload.size)
+                            val serverIp = dnsOriginalServer.remove(srcPort) ?: VPN_DNS_IP_INT
+                            val udpPkt = IpPacketUtils.buildUdpPacket(
+                                srcIp = serverIp,
+                                dstIp = VPN_CLIENT_IP_INT,
+                                srcPort = 53,
+                                dstPort = srcPort,
+                                payload = dnsResp
+                            )
+                            writeTun(udpPkt)
+                        }
+                    }
+                    EasyPanProtocol.TYPE_UDP_DATA -> {
+                        if (frame.payload.size > 8) {
+                            val bb = ByteBuffer.wrap(frame.payload)
+                            val remoteIp = bb.int
+                            val remotePort = bb.short.toInt() and 0xFFFF
+                            val localPort = bb.short.toInt() and 0xFFFF
+                            val udpPayload = frame.payload.copyOfRange(8, frame.payload.size)
+                            val udpPkt = IpPacketUtils.buildUdpPacket(
+                                srcIp = remoteIp,
+                                dstIp = VPN_CLIENT_IP_INT,
+                                srcPort = remotePort,
+                                dstPort = localPort,
+                                payload = udpPayload
+                            )
+                            writeTun(udpPkt)
+                        }
+                    }
+                    EasyPanProtocol.TYPE_PONG -> {
+                        lastPongMs.set(System.currentTimeMillis())
+                        if (frame.payload.size >= 14) {
+                            val bb = ByteBuffer.wrap(frame.payload)
+                            val sentTs = bb.long
+                            val dnsHits = bb.int.toLong() and 0xFFFFFFFFL
+                            val rtt = (System.currentTimeMillis() - sentTs).coerceAtLeast(1)
+                            EasyPanState.update {
+                                it.copy(
+                                    rttMs = rtt,
+                                    dnsHits = dnsHits,
+                                    activeStreams = tcpMgr.activeCount
+                                )
+                            }
+                            if (detailedNotif) {
+                                updateNotification("Connected • ${rtt}ms RTT • ${tcpMgr.activeCount} streams")
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            if (running.get() && sessionAlive.get()) {
+                EasyPanState.log("Bluetooth reader error: ${e.javaClass.simpleName}: ${e.message}")
+            }
+        } finally {
+            sessionAlive.set(false)
+            if (currentTcpMgr === tcpMgr) currentTcpMgr = null
+            if (currentWriter === writer) currentWriter = null
+            writer.close()
+            tcpMgr.clearAll()
+            pingThread.interrupt()
+            try {
+                sock.close()
+            } catch (_: Exception) {
+            }
+            writerThread.join(500)
+        }
+    }
+}

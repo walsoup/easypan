@@ -1,0 +1,35 @@
+# Binaries and build outputs
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+build/
+out/
+
+# Gradle / Android Studio
+.gradle/
+local.properties
+gradle.properties.local
+*.iml
+.idea/
+captures/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+*~
+*.swp
+
+# Logs
+*.log
+
+# Release signing keys never belong in git
+*.jks
+*.keystore
