@@ -17,6 +17,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -60,7 +65,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.platform.LocalView
@@ -317,40 +324,46 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Alive logo: static glyph when settled (arrow green iff connected),
-     * PathMeasure ribbon animation while connecting.
+     * Alive logo: chevrons stay put, arrow green iff connected. While
+     * connecting, the red arrow pulses in and out of existence.
      */
     @Composable
     private fun AnimatedLogoTile(connected: Boolean, connecting: Boolean) {
         val c = Linen.colors
         val live = if (c.isDark) EasyPanLiveDark else EasyPanLiveLight
-        if (connecting) {
-            ConnectingIcon(
-                size = 56.dp,
-                hostColor = c.text,
-                tunnelColor = live,
-            )
-            return
-        }
         val arrow = if (connected) live else c.rec
-        val glyph = remember(c.text, arrow) {
-            ImageVector.Builder(
-                name = "easypan",
-                defaultWidth = 24.dp,
-                defaultHeight = 24.dp,
-                viewportWidth = 24f,
-                viewportHeight = 24f,
-            ).apply {
-                listOf(LOGO_CHEVRON_1, LOGO_CHEVRON_2).forEach { d ->
-                    addPath(PathParser().parsePathString(d).toNodes(), fill = SolidColor(c.text))
-                }
-                listOf(LOGO_ARROW_1, LOGO_ARROW_2).forEach { d ->
-                    addPath(PathParser().parsePathString(d).toNodes(), fill = SolidColor(arrow))
-                }
-            }.build()
+        val pulse = rememberInfiniteTransition(label = "arrowPulse")
+        val alpha by pulse.animateFloat(
+            0f, 1f,
+            infiniteRepeatable(tween(700), RepeatMode.Reverse),
+            label = "alpha",
+        )
+        val chevrons = remember(c.text) { logoVector(listOf(LOGO_CHEVRON_1, LOGO_CHEVRON_2), c.text) }
+        val arrowVec = remember(arrow) { logoVector(listOf(LOGO_ARROW_1, LOGO_ARROW_2), arrow) }
+        Box(Modifier.size(56.dp)) {
+            Image(chevrons, contentDescription = "EasyPan", modifier = Modifier.matchParentSize())
+            Image(
+                arrowVec,
+                contentDescription = null,
+                modifier = Modifier
+                    .matchParentSize()
+                    .graphicsLayer { this.alpha = if (connecting) alpha else 1f },
+            )
         }
-        Image(glyph, contentDescription = "EasyPan", modifier = Modifier.size(56.dp))
     }
+
+    private fun logoVector(pathData: List<String>, fill: Color): ImageVector =
+        ImageVector.Builder(
+            name = "easypan",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            pathData.forEach { d ->
+                addPath(PathParser().parsePathString(d).toNodes(), fill = SolidColor(fill))
+            }
+        }.build()
 
     /** Open header: peer name, metadata sub-row. No box. */
     @Composable
