@@ -14,6 +14,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import java.net.SocketTimeoutException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.io.DataInputStream
@@ -78,6 +79,9 @@ class EasyPanVpnService : VpnService() {
         private const val WATCHDOG_TIMEOUT_MS = 20_000L
         private const val PING_ACTIVE_MS = 1_500L
         private const val PING_IDLE_MS = 5_000L
+
+        /** One RFCOMM connect() may block this long before we kill it and try the next fallback. */
+        private const val CONNECT_TIMEOUT_MS = 5_000L
 
         const val VPN_CLIENT_IP = "10.200.0.2"
         const val VPN_MTU = 1420
@@ -165,22 +169,20 @@ class EasyPanVpnService : VpnService() {
             .build()
     }
 
+    @Volatile
+    private var lastNotifText: String? = null
+
     private fun updateNotification(text: String) {
+        if (text == lastNotifText) return
+        lastNotifText = text
         val nm = getSystemService(NotificationManager::class.java)
         nm.notify(NOTIF_ID, buildNotification(text))
     }
 
-    @Volatile
-    private var autoReconnect = true
-
-    @Volatile
-    private var detailedNotif = true
-
     private fun startTunnel() {
         if (!running.compareAndSet(false, true)) return
 
-        autoReconnect = EasyPanPrefs.autoReconnect(this)
-        detailedNotif = EasyPanPrefs.detailedNotification(this)
+        lastNotifText = null
         ensureNotificationChannel()
         val notif = buildNotification("Connecting to $hostName...")
         if (Build.VERSION.SDK_INT >= 34) {
@@ -287,7 +289,8 @@ class EasyPanVpnService : VpnService() {
             val attemptStart = SystemClock.elapsedRealtime()
             try {
                 s = make()
-                s.connect()
+                val err = connectWithTimeout(s, CONNECT_TIMEOUT_MS)
+                if (err != null) throw err
                 val took = SystemClock.elapsedRealtime() - attemptStart
                 if (errors.isNotEmpty()) {
                     EasyPanState.log("RFCOMM $name fallback worked after ${took}ms.")
@@ -313,7 +316,8 @@ class EasyPanVpnService : VpnService() {
         try {
             val m = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
             s = m.invoke(device, EasyPanProtocol.RFCOMM_CHANNEL) as BluetoothSocket
-            s.connect()
+            val err = connectWithTimeout(s, CONNECT_TIMEOUT_MS)
+            if (err != null) throw err
             val took = SystemClock.elapsedRealtime() - directStart
             EasyPanState.log("RFCOMM direct-channel fallback worked after ${took}ms.")
             return s
@@ -325,6 +329,36 @@ class EasyPanVpnService : VpnService() {
             }
         }
         throw IllegalStateException("RFCOMM connect failed (${errors.joinToString("; ")})")
+    }
+
+    /**
+     * connect() with a timeout (returns null on success). BluetoothSocket has
+     * no timeout API and can block 10-20s on a cold link; racing it on a worker
+     * thread and closing the socket on timeout keeps one stuck attempt from
+     * eating the whole fallback chain. Join gives us the happens-before edge
+     * for [failure], and the socket is always closed on the way out.
+     */
+    private fun connectWithTimeout(sock: BluetoothSocket, timeoutMs: Long): Exception? {
+        var failure: Exception? = null
+        val t = Thread({
+            try {
+                sock.connect()
+            } catch (e: Exception) {
+                failure = e
+            }
+        }, "easypan-connect")
+        t.isDaemon = true
+        t.start()
+        t.join(timeoutMs)
+        if (t.isAlive) {
+            try {
+                sock.close()
+            } catch (_: Exception) {
+            }
+            t.join(1000)
+            return SocketTimeoutException("connect timed out after ${timeoutMs}ms")
+        }
+        return failure
     }
 
     private fun runReconnectLoop(tun: ParcelFileDescriptor) {
@@ -363,7 +397,7 @@ class EasyPanVpnService : VpnService() {
                 // connect() grabs a dead channel ("read failed") or a
                 // dead-on-arrival socket that dies with 0 bytes.
                 if (!running.get()) break
-                if (!autoReconnect) {
+                if (!EasyPanPrefs.autoReconnect(this)) {
                     EasyPanState.log("Link dropped and auto-reconnect is off; stopping.")
                     stopTunnel()
                     stopSelf()
@@ -376,7 +410,7 @@ class EasyPanVpnService : VpnService() {
                 }
             } catch (e: Exception) {
                 if (!running.get()) break
-                if (!autoReconnect) {
+                if (!EasyPanPrefs.autoReconnect(this)) {
                     EasyPanState.log("Link error and auto-reconnect is off; stopping.")
                     stopTunnel()
                     stopSelf()
@@ -610,9 +644,13 @@ class EasyPanVpnService : VpnService() {
                                     activeStreams = tcpMgr.activeCount
                                 )
                             }
-                            if (detailedNotif) {
-                                updateNotification("Connected • ${rtt}ms RTT • ${tcpMgr.activeCount} streams")
-                            }
+                            updateNotification(
+                                if (EasyPanPrefs.detailedNotification(this)) {
+                                    "Connected • ${rtt}ms RTT • ${tcpMgr.activeCount} streams"
+                                } else {
+                                    "Connected to $hostName"
+                                }
+                            )
                         }
                     }
                 }
