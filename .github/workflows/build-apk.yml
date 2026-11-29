@@ -23,11 +23,11 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
-
-      - name: Install platform and build-tools
-        run: |
-          yes | sdkmanager --licenses >/dev/null
-          sdkmanager "platforms;android-37" "platform-tools" "build-tools;36.0.0"
+        with:
+          # NOTE: the action's default package list includes the long-removed
+          # 'tools' package and fails; list exactly what AGP needs instead.
+          # Licenses are accepted by the action itself.
+          packages: platform-tools "platforms;android-37" "build-tools;36.0.0"
 
       - name: Build debug APK
         working-directory: android
@@ -62,11 +62,11 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
-
-      - name: Install platform and build-tools
-        run: |
-          yes | sdkmanager --licenses >/dev/null
-          sdkmanager "platforms;android-37" "platform-tools" "build-tools;36.0.0"
+        with:
+          # NOTE: the action's default package list includes the long-removed
+          # 'tools' package and fails; list exactly what AGP needs instead.
+          # Licenses are accepted by the action itself.
+          packages: platform-tools "platforms;android-37" "build-tools;36.0.0"
 
       - name: Check for keystore secret
         id: keystore
