@@ -2,11 +2,15 @@ package app.walsoup.easypan
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
@@ -95,6 +99,15 @@ class MainActivity : ComponentActivity() {
 
     private val pairedDevices = mutableStateListOf<BluetoothDevice>()
     private var selectedMac by mutableStateOf<String?>(null)
+
+    /** Nearby unpaired devices seen by inquiry scan (mac -> device). */
+    private val nearbyDevices = mutableStateListOf<BluetoothDevice>()
+    private var discovering by mutableStateOf(false)
+    private var bondingMac by mutableStateOf<String?>(null)
+
+    /** Macs proven (not) to offer the EasyPan UUID via SDP, uppercased. */
+    private var capableMacs by mutableStateOf(setOf<String>())
+    private var uuidCheckedMacs by mutableStateOf(setOf<String>())
     private var showSettings by mutableStateOf(false)
     private var theme by mutableStateOf(EasyPanPrefs.THEME_SYSTEM)
     private var autoReconnectUi by mutableStateOf(true)
@@ -112,10 +125,61 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+    private val btReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                BluetoothDevice.ACTION_FOUND -> {
+                    val device: BluetoothDevice? =
+                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                    if (device != null && device.address != null &&
+                        pairedDevices.none { it.address == device.address } &&
+                        nearbyDevices.none { it.address == device.address }
+                    ) {
+                        nearbyDevices.add(device)
+                    }
+                }
+                BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> discovering = false
+                BluetoothDevice.ACTION_UUID -> {
+                    val device: BluetoothDevice? =
+                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                    if (device != null) onServiceUuids(device)
+                }
+                BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
+                    val device: BluetoothDevice? =
+                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                    val state = intent.getIntExtra(
+                        BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE
+                    )
+                    if (device != null && state == BluetoothDevice.BOND_BONDED) {
+                        bondingMac = null
+                        nearbyDevices.removeAll { it.address == device.address }
+                        refreshPairedDevices()
+                        selectPeer(device.address, persist = true)
+                        Toast.makeText(
+                            this@MainActivity, "Paired with ${device.name ?: device.address}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        registerReceiver(
+            btReceiver,
+            IntentFilter().apply {
+                addAction(BluetoothDevice.ACTION_FOUND)
+                addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
+                addAction(BluetoothDevice.ACTION_UUID)
+                addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            }
+        )
         ensurePermissions()
+        selectedMac = EasyPanPrefs.lastMac(this)
         refreshPairedDevices()
+        if (pairedDevices.isEmpty()) startScan()
         refreshSettingsUi()
         setContent {
             val dark = when (theme) {
@@ -181,12 +245,30 @@ class MainActivity : ComponentActivity() {
         "?"
     }
 
+    override fun onDestroy() {
+        try {
+            unregisterReceiver(btReceiver)
+        } catch (_: Exception) {
+        }
+        super.onDestroy()
+    }
+
     private fun ensurePermissions() {
         val needed = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= 31 &&
             checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
         ) {
             needed += Manifest.permission.BLUETOOTH_CONNECT
+        }
+        if (Build.VERSION.SDK_INT >= 31 &&
+            checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed += Manifest.permission.BLUETOOTH_SCAN
+        }
+        if (Build.VERSION.SDK_INT <= 30 &&
+            checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed += Manifest.permission.ACCESS_FINE_LOCATION
         }
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -212,10 +294,97 @@ class MainActivity : ComponentActivity() {
         val bonded = adapter.bondedDevices?.toList().orEmpty()
         pairedDevices.clear()
         pairedDevices.addAll(bonded)
-        if (bonded.none { it.address.equals(selectedMac, ignoreCase = true) }) {
-            selectedMac = bonded.firstOrNull {
-                it.address.equals(EasyPanProtocol.DEFAULT_HOST_MAC, ignoreCase = true)
-            }?.address ?: bonded.firstOrNull()?.address
+        nearbyDevices.removeAll { near -> bonded.any { it.address == near.address } }
+        // SDP-probe every bonded device so we can auto-pick the one that
+        // actually speaks EasyPan (results arrive via ACTION_UUID).
+        bonded.forEach {
+            try {
+                it.fetchUuidsWithSdp()
+            } catch (_: Exception) {
+            }
+        }
+        autoSelectPeer()
+    }
+
+    /** Best peer wins: saved MAC, SDP-proven peer, default MAC, first bonded. */
+    private fun autoSelectPeer() {
+        val bonded = pairedDevices.toList()
+        if (bonded.any { it.address.equals(selectedMac, ignoreCase = true) }) return
+        val saved = EasyPanPrefs.lastMac(this)
+        selectPeer(
+            bonded.firstOrNull { it.address.equals(saved, ignoreCase = true) }?.address
+                ?: bonded.firstOrNull { capableMacs.contains(it.address.uppercase()) }?.address
+                ?: bonded.firstOrNull {
+                    it.address.equals(EasyPanProtocol.DEFAULT_HOST_MAC, ignoreCase = true)
+                }?.address
+                ?: bonded.firstOrNull()?.address,
+            persist = true,
+        )
+    }
+
+    private fun selectPeer(mac: String?, persist: Boolean) {
+        selectedMac = mac
+        if (persist && mac != null) EasyPanPrefs.setLastMac(this, mac)
+    }
+
+    /** ACTION_UUID handler: record SDP proof and steal selection if ours is a dud. */
+    private fun onServiceUuids(device: BluetoothDevice) {
+        val mac = device.address.uppercase()
+        val uuids = try {
+            device.uuids?.toList().orEmpty()
+        } catch (_: Exception) {
+            return
+        }
+        uuidCheckedMacs = uuidCheckedMacs + mac
+        if (uuids.any { it.uuid == EasyPanProtocol.SERVICE_UUID }) {
+            capableMacs = capableMacs + mac
+            val currentDud = selectedMac != null &&
+                uuidCheckedMacs.contains(selectedMac!!.uppercase()) &&
+                !capableMacs.contains(selectedMac!!.uppercase())
+            if (selectedMac == null || currentDud) {
+                selectPeer(device.address, persist = true)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startScan(): Boolean {
+        val adapter = getSystemService(BluetoothManager::class.java)?.adapter ?: return false
+        if (!adapter.isEnabled) return false
+        if (Build.VERSION.SDK_INT >= 31 &&
+            checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        if (Build.VERSION.SDK_INT <= 30 &&
+            checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        try {
+            if (adapter.isDiscovering) adapter.cancelDiscovery()
+        } catch (_: Exception) {
+        }
+        nearbyDevices.clear()
+        discovering = adapter.startDiscovery()
+        return discovering
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun bondAndSelect(device: BluetoothDevice) {
+        bondingMac = device.address
+        try {
+            if (!device.createBond()) {
+                bondingMac = null
+                Toast.makeText(this, "Couldn't start pairing", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(
+                    this, "Pairing with ${device.name ?: device.address}…",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        } catch (_: Exception) {
+            bondingMac = null
         }
     }
 
@@ -224,6 +393,7 @@ class MainActivity : ComponentActivity() {
         val device = pairedDevices.firstOrNull {
             it.address.equals(selectedMac, ignoreCase = true)
         }
+        if (device != null) EasyPanPrefs.setLastMac(this, device.address)
         val intent = Intent(this, EasyPanVpnService::class.java).apply {
             action = EasyPanVpnService.ACTION_START
             putExtra(EasyPanVpnService.EXTRA_HOST_MAC, device?.address ?: EasyPanProtocol.DEFAULT_HOST_MAC)
@@ -403,45 +573,120 @@ class MainActivity : ComponentActivity() {
             }
             if (!stats.running) {
                 Spacer(Modifier.height(10.dp))
-                if (pairedDevices.isEmpty()) {
-                    Text(
-                        "No paired peers. Pair one in Bluetooth settings first.",
-                        style = Linen.type.caption,
-                        color = c.muted,
+                Box {
+                    MiniChip(
+                        if (pairedDevices.isEmpty() && nearbyDevices.isEmpty()) "Find peer"
+                        else "Change peer",
+                        onClick = {
+                            refreshPairedDevices()
+                            if (pairedDevices.isEmpty()) startScan()
+                            onPeerMenuChange(true)
+                        },
                     )
-                } else {
-                    Box {
-                        MiniChip("Change peer", onClick = { onPeerMenuChange(true) })
-                        DropdownMenu(
-                            expanded = peerMenuOpen,
-                            onDismissRequest = { onPeerMenuChange(false) },
-                        ) {
-                            pairedDevices.forEach { device ->
-                                DropdownMenuItem(
-                                    text = {
-                                        Column {
-                                            Text(
-                                                device.name ?: device.address,
-                                                style = Linen.type.body,
-                                            )
-                                            Text(
-                                                device.address,
-                                                style = Linen.type.monoTiny,
-                                                color = c.muted,
-                                            )
-                                        }
-                                    },
-                                    onClick = {
-                                        selectedMac = device.address
-                                        onPeerMenuChange(false)
-                                    },
-                                )
+                    DropdownMenu(
+                        expanded = peerMenuOpen,
+                        onDismissRequest = { onPeerMenuChange(false) },
+                    ) {
+                        if (pairedDevices.isEmpty() && nearbyDevices.isEmpty() && !discovering) {
+                            PeerMenuHint("No peers yet. Tap Rescan with the computer nearby.")
+                        }
+                        val (capable, plain) = pairedDevices.partition {
+                            capableMacs.contains(it.address.uppercase())
+                        }
+                        if (capable.isNotEmpty()) {
+                            PeerMenuHeader("EasyPan peers")
+                            capable.forEach { device ->
+                                PeerMenuDevice(device, badge = "EasyPan") {
+                                    selectPeer(device.address, persist = true)
+                                    onPeerMenuChange(false)
+                                }
                             }
                         }
+                        if (plain.isNotEmpty()) {
+                            PeerMenuHeader("Paired devices")
+                            plain.forEach { device ->
+                                PeerMenuDevice(device, badge = null) {
+                                    selectPeer(device.address, persist = true)
+                                    onPeerMenuChange(false)
+                                }
+                            }
+                        }
+                        if (nearbyDevices.isNotEmpty()) {
+                            PeerMenuHeader("Nearby")
+                            nearbyDevices.forEach { device ->
+                                PeerMenuDevice(
+                                    device,
+                                    badge = if (device.address == bondingMac) "Pairing…"
+                                    else "Tap to pair",
+                                ) {
+                                    onPeerMenuChange(false)
+                                    bondAndSelect(device)
+                                }
+                            }
+                        }
+                        PeerMenuHeader(if (discovering) "Scanning…" else "Nearby scan")
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (discovering) "Scanning for peers…" else "Rescan",
+                                    style = Linen.type.body,
+                                )
+                            },
+                            enabled = !discovering,
+                            onClick = { startScan() },
+                        )
                     }
                 }
             }
         }
+    }
+
+    @Composable
+    private fun PeerMenuHeader(text: String) {
+        Text(
+            text,
+            style = Linen.type.overline,
+            color = Linen.colors.muted,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+        )
+    }
+
+    @Composable
+    private fun PeerMenuHint(text: String) {
+        Text(
+            text,
+            style = Linen.type.caption,
+            color = Linen.colors.textSecondary,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+        )
+    }
+
+    @Composable
+    private fun PeerMenuDevice(
+        device: BluetoothDevice,
+        badge: String?,
+        onPick: () -> Unit,
+    ) {
+        val c = Linen.colors
+        DropdownMenuItem(
+            text = {
+                Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            device.name ?: device.address,
+                            style = Linen.type.body,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (badge != null) {
+                            Spacer(Modifier.width(8.dp))
+                            Text(badge, style = Linen.type.monoTiny, color = c.primary)
+                        }
+                    }
+                    Text(device.address, style = Linen.type.monoTiny, color = c.muted)
+                }
+            },
+            onClick = onPick,
+        )
     }
 
     /** One tonal surface, 2x2 cells split by hairlines. No per-stat boxes. */

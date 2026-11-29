@@ -12,6 +12,7 @@ object EasyPanPrefs {
     private const val KEY_THEME = "theme"
     private const val KEY_AUTO_RECONNECT = "auto_reconnect"
     private const val KEY_DETAILED_NOTIFICATION = "detailed_notification"
+    private const val KEY_LAST_MAC = "last_mac"
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
@@ -34,5 +35,11 @@ object EasyPanPrefs {
 
     fun setDetailedNotification(ctx: Context, value: Boolean) {
         prefs(ctx).edit().putBoolean(KEY_DETAILED_NOTIFICATION, value).apply()
+    }
+
+    fun lastMac(ctx: Context): String? = prefs(ctx).getString(KEY_LAST_MAC, null)
+
+    fun setLastMac(ctx: Context, mac: String) {
+        prefs(ctx).edit().putString(KEY_LAST_MAC, mac).apply()
     }
 }

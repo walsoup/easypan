@@ -13,6 +13,7 @@ import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.io.DataInputStream
@@ -283,14 +284,21 @@ class EasyPanVpnService : VpnService() {
         )
         for ((name, make) in factories) {
             var s: BluetoothSocket? = null
+            val attemptStart = SystemClock.elapsedRealtime()
             try {
                 s = make()
                 s.connect()
-                if (errors.isNotEmpty()) EasyPanState.log("RFCOMM $name fallback worked.")
+                val took = SystemClock.elapsedRealtime() - attemptStart
+                if (errors.isNotEmpty()) {
+                    EasyPanState.log("RFCOMM $name fallback worked after ${took}ms.")
+                } else {
+                    EasyPanState.log("RFCOMM $name connected in ${took}ms.")
+                }
                 return s
             } catch (e: Exception) {
+                val took = SystemClock.elapsedRealtime() - attemptStart
                 errors += "$name: ${e.message}"
-                EasyPanState.log("RFCOMM $name failed (${e.message}), trying next...")
+                EasyPanState.log("RFCOMM $name failed after ${took}ms (${e.message}), trying next...")
                 try {
                     s?.close()
                 } catch (_: Exception) {
@@ -301,11 +309,13 @@ class EasyPanVpnService : VpnService() {
         // well-known workaround for stacks stuck returning "read failed" on
         // ServiceRecord lookups; the server always listens on this channel.
         var s: BluetoothSocket? = null
+        val directStart = SystemClock.elapsedRealtime()
         try {
             val m = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
             s = m.invoke(device, EasyPanProtocol.RFCOMM_CHANNEL) as BluetoothSocket
             s.connect()
-            EasyPanState.log("RFCOMM direct-channel fallback worked.")
+            val took = SystemClock.elapsedRealtime() - directStart
+            EasyPanState.log("RFCOMM direct-channel fallback worked after ${took}ms.")
             return s
         } catch (e: Exception) {
             errors += "ch${EasyPanProtocol.RFCOMM_CHANNEL}: ${(e.cause ?: e).message}"
