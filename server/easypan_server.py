@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-EasyPan Linux Server — Split-TCP, Priority-Mux, Racing-DNS Bluetooth Reverse-Tethering Daemon.
+EasyPan Server — Split-TCP, Priority-Mux, Racing-DNS Bluetooth Reverse-Tethering Daemon.
 
-Registers a custom Bluetooth RFCOMM SPP profile via BlueZ D-Bus (ProfileManager1) and
-serves the PAN 2.0 Android VpnService app over a single low-latency RFCOMM stream.
+Linux registers a custom RFCOMM profile via BlueZ D-Bus. Windows binds Winsock
+RFCOMM channel 22 and publishes the same SDP UUID. Both serve the Android
+VpnService app over one low-latency RFCOMM stream.
 
 Smart tricks over kernel BNEP PAN:
   1. Split-TCP (PEP): terminates TCP on the phone, opens real BBR sockets on the laptop.
@@ -14,7 +15,8 @@ Smart tricks over kernel BNEP PAN:
      so 15-30% upstream packet loss never stalls DNS.
   4. Selective zlib compression: compresses text/JSON/HTTP payloads >256B when it saves >15%,
      skips already-compressed/encrypted TLS/media with zero overhead.
-  5. Adaptive Anti-Sniff: keeps Bluetooth HCI link policy RSWITCH (no-sniff) on active sessions.
+  5. On Linux, keep the HCI link policy at RSWITCH (no sniff) for the session.
+     Windows leaves link policy to the OS Bluetooth stack.
 """
 
 from __future__ import annotations
@@ -31,11 +33,6 @@ import threading
 import time
 import zlib
 from typing import Dict, Optional, Tuple
-
-import dbus
-import dbus.mainloop.glib
-import dbus.service
-from gi.repository import GLib
 
 # Protocol constants
 EASYPAN_UUID = "e7a4b210-4c9d-4e3a-9f12-70616e323030"
@@ -88,8 +85,65 @@ def _bluetooth_adapters() -> list:
     return ["hci0", "hci1"]
 
 
+def _uses_blocking_bluetooth(sock: socket.socket) -> bool:
+    """Windows RFCOMM sockets reject IOCP (AcceptEx / WSARecv)."""
+    return sys.platform == "win32" and sock.family == getattr(socket, "AF_BLUETOOTH", -1)
+
+
+def _windows_keepalive_vals(sock: socket.socket) -> None:
+    """SIO_KEEPALIVE_VALS. asyncio's TransportSocket has setsockopt but no ioctl."""
+    import ctypes
+    from ctypes import wintypes
+
+    ioctl = getattr(sock, "ioctl", None)
+    if ioctl is not None:
+        ioctl(socket.SIO_KEEPALIVE_VALS, (1, 60_000, 10_000))
+        return
+    class TcpKeepalive(ctypes.Structure):
+        _fields_ = [
+            ("onoff", wintypes.ULONG),
+            ("keepalivetime", wintypes.ULONG),
+            ("keepaliveinterval", wintypes.ULONG),
+        ]
+    values = TcpKeepalive(1, 60_000, 10_000)
+    returned = wintypes.DWORD(0)
+    ws2 = ctypes.WinDLL("ws2_32", use_last_error=True)
+    ws2.WSAIoctl.argtypes = [
+        ctypes.c_size_t, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    ws2.WSAIoctl.restype = ctypes.c_int
+    handle = sock.fileno()
+    if handle < 0:
+        handle += 1 << (ctypes.sizeof(ctypes.c_void_p) * 8)
+    if ws2.WSAIoctl(
+        handle, socket.SIO_KEEPALIVE_VALS, ctypes.byref(values), ctypes.sizeof(values),
+        None, 0, ctypes.byref(returned), None, None,
+    ) != 0:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def configure_tcp_keepalive(sock: socket.socket) -> None:
+    """60s idle probes so a NAT timeout becomes a close instead of a black hole."""
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if sys.platform == "win32":
+            # onoff, idle milliseconds, interval milliseconds.
+            _windows_keepalive_vals(sock)
+        else:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 6)
+    except (OSError, AttributeError):
+        pass
+
+
 def disable_sniff_for_peer(mac: Optional[str] = None) -> None:
     """Keep Bluetooth ACL responsive without sniff-mode 1.2s wakeup delays."""
+    if sys.platform == "win32":
+        return
     for hci in _bluetooth_adapters():
         try:
             subprocess.run(["hciconfig", hci, "lp", "RSWITCH"], capture_output=True, timeout=2)
@@ -343,9 +397,12 @@ class PriorityFrameWriter:
                         break
                     batch.extend(nxt)
 
-                await asyncio.wait_for(
-                    loop.sock_sendall(self.sock, batch), timeout=WRITER_SEND_TIMEOUT
-                )
+                if _uses_blocking_bluetooth(self.sock):
+                    await loop.run_in_executor(None, self.sock.sendall, bytes(batch))
+                else:
+                    await asyncio.wait_for(
+                        loop.sock_sendall(self.sock, batch), timeout=WRITER_SEND_TIMEOUT
+                    )
         except (OSError, asyncio.CancelledError, asyncio.TimeoutError) as e:
             log(f"Writer ended: {e!r}")
         finally:
@@ -368,7 +425,12 @@ class EasyPanSession:
 
     def __init__(self, sock: socket.socket, peer_mac: Optional[str], dns: RacingDnsResolver) -> None:
         self.sock = sock
-        self.sock.setblocking(False)
+        # A timeout (not non-blocking mode) lets a worker thread block in
+        # recv/sendall and still notice a half-dead RFCOMM link.
+        if _uses_blocking_bluetooth(sock):
+            self.sock.settimeout(SESSION_IDLE_TIMEOUT)
+        else:
+            self.sock.setblocking(False)
         self.peer_mac = peer_mac
         self.dns = dns
         self.writer = PriorityFrameWriter(self.sock)
@@ -386,9 +448,12 @@ class EasyPanSession:
             # The phone PINGs at least every 5s, so a longer silence means the
             # RFCOMM link is half-dead. Timing out here frees the session slot
             # instead of blackholing the phone until the kernel gives up.
-            chunk = await asyncio.wait_for(
-                loop.sock_recv(self.sock, n - len(buf)), timeout=SESSION_IDLE_TIMEOUT
-            )
+            if _uses_blocking_bluetooth(self.sock):
+                chunk = await loop.run_in_executor(None, self.sock.recv, n - len(buf))
+            else:
+                chunk = await asyncio.wait_for(
+                    loop.sock_recv(self.sock, n - len(buf)), timeout=SESSION_IDLE_TIMEOUT
+                )
             if not chunk:
                 return None
             buf.extend(chunk)
@@ -527,21 +592,11 @@ class EasyPanSession:
             )
             sock = writer.get_extra_info("socket")
             if sock is not None:
-                try:
-                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                    # Aggressive keepalives: chat apps hold connections idle for
-                    # tens of minutes, and middlebox NATs silently drop idle
-                    # mappings (often <5 min). Without this, sends on an idle
-                    # flow blackhole with no error anywhere. 60s refresh keeps
-                    # the mapping alive; dead peers are detected in ~2 min and
-                    # propagated to the phone as CLOSE/RESET so apps reconnect
-                    # instead of hanging on "sending...".
-                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
-                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
-                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 6)
-                except OSError:
-                    pass
+                # Chat apps hold connections idle for tens of minutes, and
+                # middlebox NATs silently drop idle mappings (often <5 min).
+                # 60s probes keep the mapping alive; dead peers surface as
+                # CLOSE/RESET so apps reconnect instead of hanging on "sending...".
+                configure_tcp_keepalive(sock)
 
             if self.closed:
                 writer.close()
@@ -567,8 +622,9 @@ class EasyPanSession:
                 self.writer.enqueue(TYPE_TCP_DATA, stream_id, data, allow_compress=True)
         except asyncio.CancelledError:
             pass
-        except Exception:
+        except Exception as exc:
             if not self.closed:
+                log(f"TCP {dst_ip}:{dst_port} failed: {exc!r}")
                 self.writer.enqueue(TYPE_TCP_RESET, stream_id, b"", tier=0)
         finally:
             self.tcp_writers.pop(stream_id, None)
@@ -654,65 +710,156 @@ class EasyPanSession:
                         pass
 
 
-class EasyPanBluezProfile(dbus.service.Object):
-    """BlueZ org.bluez.Profile1 handler that hands RFCOMM fds to the asyncio loop."""
+async def serve_tcp_test(port: int, dns: RacingDnsResolver) -> None:
+    """Optional TCP listener (EASYPAN_TCP_PORT) for local testing without Bluetooth.
 
-    def __init__(self, bus: dbus.Bus, path: str, loop: asyncio.AbstractEventLoop, dns: RacingDnsResolver) -> None:
-        super().__init__(bus, path)
-        self.asyncio_loop = loop
-        self.dns = dns
-        self._active_task: Optional[asyncio.Task] = None
-
-    @dbus.service.method("org.bluez.Profile1", in_signature="", out_signature="")
-    def Release(self) -> None:
-        log("BlueZ Profile1 released.")
-
-    @dbus.service.method("org.bluez.Profile1", in_signature="oha{sv}", out_signature="")
-    def NewConnection(self, device_path: str, fd: dbus.types.UnixFd, properties: dict) -> None:
-        raw_fd = fd.take()
-        sock = socket.fromfd(raw_fd, socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
-        os.close(raw_fd)
-
-        peer_mac = None
-        if "/dev_" in str(device_path):
-            peer_mac = str(device_path).split("/dev_")[-1].replace("_", ":")
-
-        log(f"NewConnection from {device_path} (mac={peer_mac})")
-        self.asyncio_loop.call_soon_threadsafe(self._start_session, sock, peer_mac)
-
-    def _start_session(self, sock: socket.socket, peer_mac: Optional[str]) -> None:
-        if self._active_task and not self._active_task.done():
-            log("Replacing previous active session...")
-            self._active_task.cancel()
-        session = EasyPanSession(sock, peer_mac, self.dns)
-        self._active_task = self.asyncio_loop.create_task(session.run())
-
-    @dbus.service.method("org.bluez.Profile1", in_signature="o", out_signature="")
-    def RequestDisconnection(self, device_path: str) -> None:
-        log(f"RequestDisconnection from {device_path}")
+    Accepts on the asyncio loop directly. Duplicating a Proactor socket with
+    os.dup() fails on Windows because fileno() is a SOCKET, not a CRT fd.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", port))
+    sock.listen(8)
+    sock.setblocking(False)
+    log(f"Test TCP server listening on 127.0.0.1:{port}")
+    loop = asyncio.get_running_loop()
+    try:
+        while True:
+            client, _addr = await loop.sock_accept(sock)
+            session = EasyPanSession(client, "tcp-local", dns)
+            asyncio.create_task(session.run())
+    finally:
+        sock.close()
 
 
 def run_tcp_test_server(port: int, loop: asyncio.AbstractEventLoop, dns: RacingDnsResolver) -> None:
-    """Optional TCP listener (EASYPAN_TCP_PORT) for local/ADB testing without Bluetooth."""
-    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        raw_sock = writer.get_extra_info("socket")
-        dup_fd = os.dup(raw_sock.fileno())
-        sock = socket.fromfd(dup_fd, socket.AF_INET, socket.SOCK_STREAM)
-        os.close(dup_fd)
-        writer.close()
-        session = EasyPanSession(sock, "tcp-local", dns)
-        await session.run()
+    asyncio.run_coroutine_threadsafe(serve_tcp_test(port, dns), loop)
 
-    async def start() -> None:
-        srv = await asyncio.start_server(handle_client, "127.0.0.1", port)
-        log(f"Test TCP server listening on 127.0.0.1:{port}")
-        async with srv:
-            await srv.serve_forever()
 
-    asyncio.run_coroutine_threadsafe(start(), loop)
+def _main_windows() -> None:
+    """Winsock RFCOMM server. Same frames as the BlueZ daemon, no extra packages."""
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    dns = RacingDnsResolver()
+
+    async def runner() -> None:
+        tasks = [asyncio.create_task(_serve_bluetooth(dns))]
+        tcp_port = os.environ.get("EASYPAN_TCP_PORT")
+        if tcp_port:
+            tasks.append(asyncio.create_task(serve_tcp_test(int(tcp_port), dns)))
+        await asyncio.gather(*tasks)
+
+    try:
+        loop.run_until_complete(runner())
+    except KeyboardInterrupt:
+        log("Shutting down EasyPan server...")
+        for task in asyncio.all_tasks(loop):
+            task.cancel()
+        if asyncio.all_tasks(loop):
+            loop.run_until_complete(asyncio.gather(*asyncio.all_tasks(loop), return_exceptions=True))
+    finally:
+        loop.close()
+
+
+async def _serve_bluetooth(dns: RacingDnsResolver) -> None:
+    from win_rfcomm import RfcommListener
+
+    holder: Dict[str, Optional[asyncio.Task]] = {"task": None}
+    while True:
+        listener = RfcommListener(EASYPAN_UUID, EASYPAN_RFCOMM_CHANNEL, "EasyPan Tunnel")
+        try:
+            listener.start()
+            where = listener.local_address or "this PC"
+            log(
+                f"Listening on RFCOMM channel {listener.bound_channel} "
+                f"UUID={EASYPAN_UUID} ({where})"
+            )
+            if listener.bound_channel != EASYPAN_RFCOMM_CHANNEL:
+                log(
+                    f"Windows assigned channel {listener.bound_channel} instead of "
+                    f"{EASYPAN_RFCOMM_CHANNEL}. SDP clients can still connect; "
+                    "the phone's direct-channel fallback will not."
+                )
+            if listener.sdp_error is not None:
+                log(
+                    f"SDP advertisement failed ({listener.sdp_error}). "
+                    f"Channel {listener.bound_channel} is still listening."
+                )
+            else:
+                log("Advertised EasyPan SDP record")
+
+            def on_client(sock: socket.socket, peer: str) -> None:
+                prev = holder["task"]
+                if prev is not None and not prev.done():
+                    log("Replacing previous active session...")
+                    prev.cancel()
+                log(f"NewConnection from {peer or 'unknown'}")
+                session = EasyPanSession(sock, peer or None, dns)
+                holder["task"] = asyncio.create_task(session.run())
+
+            await listener.serve(on_client)
+        except asyncio.CancelledError:
+            raise
+        except OSError as exc:
+            log(f"Bluetooth listener stopped: {exc}. Retrying in 3s.")
+        finally:
+            prev = holder["task"]
+            if prev is not None and not prev.done():
+                prev.cancel()
+            listener.close()
+        await asyncio.sleep(3)
 
 
 def main() -> None:
+    if sys.platform == "win32":
+        _main_windows()
+        return
+    _main_linux()
+
+
+def _main_linux() -> None:
+    import dbus
+    import dbus.mainloop.glib
+    import dbus.service
+    from gi.repository import GLib
+
+    class EasyPanBluezProfile(dbus.service.Object):
+        """BlueZ org.bluez.Profile1 handler that hands RFCOMM fds to the asyncio loop."""
+
+        def __init__(self, bus: dbus.Bus, path: str, loop: asyncio.AbstractEventLoop, dns: RacingDnsResolver) -> None:
+            super().__init__(bus, path)
+            self.asyncio_loop = loop
+            self.dns = dns
+            self._active_task: Optional[asyncio.Task] = None
+
+        @dbus.service.method("org.bluez.Profile1", in_signature="", out_signature="")
+        def Release(self) -> None:
+            log("BlueZ Profile1 released.")
+
+        @dbus.service.method("org.bluez.Profile1", in_signature="oha{sv}", out_signature="")
+        def NewConnection(self, device_path: str, fd: dbus.types.UnixFd, properties: dict) -> None:
+            raw_fd = fd.take()
+            sock = socket.fromfd(raw_fd, socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+            os.close(raw_fd)
+
+            peer_mac = None
+            if "/dev_" in str(device_path):
+                peer_mac = str(device_path).split("/dev_")[-1].replace("_", ":")
+
+            log(f"NewConnection from {device_path} (mac={peer_mac})")
+            self.asyncio_loop.call_soon_threadsafe(self._start_session, sock, peer_mac)
+
+        def _start_session(self, sock: socket.socket, peer_mac: Optional[str]) -> None:
+            if self._active_task and not self._active_task.done():
+                log("Replacing previous active session...")
+                self._active_task.cancel()
+            session = EasyPanSession(sock, peer_mac, self.dns)
+            self._active_task = self.asyncio_loop.create_task(session.run())
+
+        @dbus.service.method("org.bluez.Profile1", in_signature="o", out_signature="")
+        def RequestDisconnection(self, device_path: str) -> None:
+            log(f"RequestDisconnection from {device_path}")
+
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     asyncio_loop = asyncio.new_event_loop()
     dns = RacingDnsResolver()
