@@ -48,13 +48,27 @@ python server\easypan_server.py
 
 ## How it works
 
-```text
-phone apps ↔ TUN ↔ VpnService ↔ RFCOMM frames ┐
-                                              ↔ bluetooth
-PC daemon ↔ real TCP/UDP ↔ Wi-Fi / ethernet   ┘
+```mermaid
+flowchart LR
+    subgraph Phone["Android phone — android/app (app.walsoup.easypan)"]
+        Apps["Phone apps"] --> TUN["TUN interface<br/>10.200.0.2, MTU 1420"]
+        TUN --> VPN["EasyPanVpnService<br/>split TCP + TcpFlowManager"]
+        VPN --> Proto["EasyPanProtocol<br/>RFCOMM frames, zlib, priority"]
+        UI["MainActivity / SettingsScreen<br/>bonded-device picker"] -.-> VPN
+    end
+    subgraph PC["Computer — server/"]
+        Daemon["easypan_server.py<br/>RFCOMM daemon, ch 22"]
+        Win["win_rfcomm.py<br/>Windows Winsock + SDP"]
+        Daemon --> Sock["Real TCP/UDP sockets<br/>BBR, TCP_NODELAY, DNS cache"]
+        Win -.-> Daemon
+    end
+    Proto -->|"Bluetooth RFCOMM<br/>UUID e7a4b210-…-70616e323030"| Daemon
+    Sock --> Net["Wi-Fi / ethernet → internet"]
 ```
 
 The daemon advertises its UUID on RFCOMM channel 22 (BlueZ on Linux, a Winsock SDP record on Windows). The phone connects, the daemon relays each stream, and the phone kernel sees a normal VPN interface (`10.200.0.2`, MTU 1420).
+
+Demo status: no emulator capture in this pass (`skipped (needs-android-emulator)`). The diagram above reflects the shipping phone/daemon split; `assets/icon.png` is the only bundled product image.
 
 ## Notes
 
