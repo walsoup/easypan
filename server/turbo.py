@@ -1358,11 +1358,13 @@ async def render_dom_with_browser(
             "--dump-dom",
             url,
         ]
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
+        errors_path = os.path.join(tmp_dir, "easypan-stderr.log")
+        with open(errors_path, "wb") as errors:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=errors,
+            )
         dom = bytearray()
 
         async def read_dom(out: asyncio.StreamReader) -> None:
@@ -1378,7 +1380,9 @@ async def render_dom_with_browser(
         assert proc.stdout is not None
         await asyncio.wait_for(read_dom(proc.stdout), timeout=timeout)
         if not dom.strip():
-            raise FetchError("Headless browser failed to render page")
+            with open(errors_path, "rb") as errors:
+                reason = errors.read(4000).decode("utf-8", errors="replace").strip()
+            raise FetchError(f"Headless browser failed to render page: {reason or 'no error given'}")
         return dom.decode("utf-8", errors="replace")
     except asyncio.TimeoutError as exc:
         raise FetchError("Headless browser render timed out", status=504) from exc
