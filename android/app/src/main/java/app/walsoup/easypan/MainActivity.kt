@@ -83,7 +83,6 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.walsoup.linen.Linen
-import com.walsoup.linen.LinenDimens
 import com.walsoup.linen.LinenTheme
 import com.walsoup.linen.RoundIconButton
 import com.walsoup.linen.ScreenMargin
@@ -112,6 +111,8 @@ class MainActivity : ComponentActivity() {
     private var theme by mutableStateOf(EasyPanPrefs.THEME_SYSTEM)
     private var autoReconnectUi by mutableStateOf(true)
     private var detailedNotifUi by mutableStateOf(true)
+    private var avoidQuicUi by mutableStateOf(true)
+    private var appSaverUi by mutableStateOf(false)
 
     private val permsLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -187,7 +188,7 @@ class MainActivity : ComponentActivity() {
                 EasyPanPrefs.THEME_DARK -> true
                 else -> isSystemInDarkTheme()
             }
-            LinenTheme(darkTheme = dark, lightColors = EasyPanLightColors, darkColors = EasyPanDarkColors) {
+            LinenTheme(dialect = EasyPanDialect, darkTheme = dark) {
                 // Match the status-bar icon tint to the active theme, not the system one.
                 val view = LocalView.current
                 SideEffect {
@@ -205,6 +206,16 @@ class MainActivity : ComponentActivity() {
                         onAutoReconnectChange = {
                             autoReconnectUi = it
                             EasyPanPrefs.setAutoReconnect(this, it)
+                        },
+                        avoidQuic = avoidQuicUi,
+                        onAvoidQuicChange = {
+                            avoidQuicUi = it
+                            EasyPanPrefs.setAvoidQuic(this, it)
+                        },
+                        appSaver = appSaverUi,
+                        onAppSaverChange = {
+                            appSaverUi = it
+                            EasyPanPrefs.setAppSaver(this, it)
                         },
                         detailedNotification = detailedNotifUi,
                         onDetailedNotificationChange = {
@@ -231,6 +242,8 @@ class MainActivity : ComponentActivity() {
         theme = EasyPanPrefs.getTheme(this)
         autoReconnectUi = EasyPanPrefs.autoReconnect(this)
         detailedNotifUi = EasyPanPrefs.detailedNotification(this)
+        avoidQuicUi = EasyPanPrefs.avoidQuic(this)
+        appSaverUi = EasyPanPrefs.appSaver(this)
     }
 
     private fun appVersion(): String = try {
@@ -436,7 +449,7 @@ class MainActivity : ComponentActivity() {
         Column(
             Modifier
                 .fillMaxSize()
-                .background(Linen.colors.bg)
+                .background(Linen.colors.ground)
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .padding(start = ScreenMargin, end = ScreenMargin, top = 12.dp, bottom = 16.dp),
@@ -446,8 +459,8 @@ class MainActivity : ComponentActivity() {
             val liveTop = if (c.isDark) EasyPanLiveDark else EasyPanLiveLight
             val (statusColorTop, statusWordTop) = when {
                 s.connected -> liveTop to "Connected"
-                connectingTop -> c.textSecondary to "Connecting"
-                else -> c.muted to "Disconnected"
+                connectingTop -> c.inkMuted to "Connecting"
+                else -> c.inkSubtle to "Disconnected"
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -501,14 +514,14 @@ class MainActivity : ComponentActivity() {
     private fun AnimatedLogoTile(connected: Boolean, connecting: Boolean) {
         val c = Linen.colors
         val live = if (c.isDark) EasyPanLiveDark else EasyPanLiveLight
-        val arrow = if (connected) live else c.rec
+        val arrow = if (connected) live else c.danger
         val pulse = rememberInfiniteTransition(label = "arrowPulse")
         val alpha by pulse.animateFloat(
             0f, 1f,
             infiniteRepeatable(tween(700), RepeatMode.Reverse),
             label = "alpha",
         )
-        val chevrons = remember(c.text) { logoVector(listOf(LOGO_CHEVRON_1, LOGO_CHEVRON_2), c.text) }
+        val chevrons = remember(c.ink) { logoVector(listOf(LOGO_CHEVRON_1, LOGO_CHEVRON_2), c.ink) }
         val arrowVec = remember(arrow) { logoVector(listOf(LOGO_ARROW_1, LOGO_ARROW_2), arrow) }
         Box(Modifier.size(56.dp)) {
             Image(chevrons, contentDescription = "EasyPan", modifier = Modifier.matchParentSize())
@@ -549,7 +562,7 @@ class MainActivity : ComponentActivity() {
             Text(
                 peerName,
                 style = Linen.type.title,
-                color = c.text,
+                color = c.ink,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -557,7 +570,7 @@ class MainActivity : ComponentActivity() {
             Text(
                 if (stats.running) "$peerMac · ${EasyPanVpnService.VPN_CLIENT_IP}" else peerMac,
                 style = Linen.type.monoTiny,
-                color = c.textSecondary,
+                color = c.inkMuted,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -566,7 +579,7 @@ class MainActivity : ComponentActivity() {
                 Text(
                     stats.statusText,
                     style = Linen.type.bodySecondary,
-                    color = c.textSecondary,
+                    color = c.inkMuted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -646,7 +659,7 @@ class MainActivity : ComponentActivity() {
         Text(
             text,
             style = Linen.type.overline,
-            color = Linen.colors.muted,
+            color = Linen.colors.inkSubtle,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
         )
     }
@@ -656,7 +669,7 @@ class MainActivity : ComponentActivity() {
         Text(
             text,
             style = Linen.type.caption,
-            color = Linen.colors.textSecondary,
+            color = Linen.colors.inkMuted,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
         )
     }
@@ -679,10 +692,10 @@ class MainActivity : ComponentActivity() {
                         )
                         if (badge != null) {
                             Spacer(Modifier.width(8.dp))
-                            Text(badge, style = Linen.type.monoTiny, color = c.primary)
+                            Text(badge, style = Linen.type.monoTiny, color = c.accent)
                         }
                     }
-                    Text(device.address, style = Linen.type.monoTiny, color = c.muted)
+                    Text(device.address, style = Linen.type.monoTiny, color = c.inkSubtle)
                 }
             },
             onClick = onPick,
@@ -696,7 +709,7 @@ class MainActivity : ComponentActivity() {
         Column(
             Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(LinenDimens.CardRadius))
+                .clip(RoundedCornerShape(EasyPanMetrics.cardRadius))
                 .background(c.surface),
         ) {
             Row(
@@ -759,7 +772,7 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun MetricCell(label: String, number: String, unit: String, modifier: Modifier = Modifier) {
         Column(modifier.padding(14.dp)) {
-            Text(label, style = Linen.type.overline, color = Linen.colors.muted, maxLines = 1)
+            Text(label, style = Linen.type.overline, color = Linen.colors.inkSubtle, maxLines = 1)
             Spacer(Modifier.height(6.dp))
             MetricValue(number, unit, Linen.type.monoDock)
         }
@@ -770,15 +783,15 @@ class MainActivity : ComponentActivity() {
         val (txNum, txUnit) = formatBytesSplit(txBytes)
         val (rxNum, rxUnit) = formatBytesSplit(rxBytes)
         Column(modifier.padding(14.dp)) {
-            Text("Transfer", style = Linen.type.overline, color = Linen.colors.muted, maxLines = 1)
+            Text("Transfer", style = Linen.type.overline, color = Linen.colors.inkSubtle, maxLines = 1)
             Spacer(Modifier.height(6.dp))
             Row {
-                Text("↑ ", style = Linen.type.monoSmall, color = Linen.colors.muted)
+                Text("↑ ", style = Linen.type.monoSmall, color = Linen.colors.inkSubtle)
                 MetricValue(txNum, txUnit, Linen.type.monoSmall)
             }
             Spacer(Modifier.height(2.dp))
             Row {
-                Text("↓ ", style = Linen.type.monoSmall, color = Linen.colors.muted)
+                Text("↓ ", style = Linen.type.monoSmall, color = Linen.colors.inkSubtle)
                 MetricValue(rxNum, rxUnit, Linen.type.monoSmall)
             }
         }
@@ -791,7 +804,7 @@ class MainActivity : ComponentActivity() {
             Text(
                 number,
                 style = style,
-                color = Linen.colors.text,
+                color = Linen.colors.ink,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -799,7 +812,7 @@ class MainActivity : ComponentActivity() {
                 Text(
                     unit,
                     style = Linen.type.monoTiny,
-                    color = Linen.colors.muted,
+                    color = Linen.colors.inkSubtle,
                     maxLines = 1,
                     modifier = Modifier
                         .alignByBaseline()
@@ -835,14 +848,14 @@ class MainActivity : ComponentActivity() {
                 Text(
                     "Live log",
                     style = Linen.type.overline,
-                    color = c.muted,
+                    color = c.inkSubtle,
                     modifier = Modifier.weight(1f),
                 )
                 MiniChip("Copy", onClick = onCopy)
                 MiniChip("Expand", onClick = onExpand)
             }
             Spacer(Modifier.height(6.dp))
-            val shape = RoundedCornerShape(LinenDimens.CardRadius)
+            val shape = RoundedCornerShape(EasyPanMetrics.cardRadius)
             Box(
                 Modifier
                     .fillMaxWidth()
@@ -855,7 +868,7 @@ class MainActivity : ComponentActivity() {
                     Text(
                         "Ready. Tap Connect to start the tunnel.",
                         style = Linen.type.caption,
-                        color = c.textSecondary,
+                        color = c.inkMuted,
                     )
                 } else {
                     LazyColumn(
@@ -881,7 +894,7 @@ class MainActivity : ComponentActivity() {
             Text(
                 timestamp ?: "",
                 style = Linen.type.monoDense,
-                color = Linen.colors.muted,
+                color = Linen.colors.inkSubtle,
                 maxLines = 1,
                 softWrap = false,
             )
@@ -901,9 +914,9 @@ class MainActivity : ComponentActivity() {
         val m = message.lowercase(Locale.US)
         return when {
             m.contains("disconnect") || m.contains("failed") || m.contains("error") ||
-                m.contains("reset") || m.contains("watchdog") -> c.rec
+                m.contains("reset") || m.contains("watchdog") -> c.danger
             m.contains("connect") -> if (c.isDark) EasyPanLiveDark else EasyPanLiveLight
-            else -> c.textSecondary
+            else -> c.inkMuted
         }
     }
 
@@ -927,7 +940,7 @@ class MainActivity : ComponentActivity() {
             onDismissRequest = onDismiss,
             properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
-            val shape = RoundedCornerShape(LinenDimens.CardRadius)
+            val shape = RoundedCornerShape(EasyPanMetrics.cardRadius)
             Box(
                 Modifier
                     .fillMaxWidth()
@@ -944,7 +957,7 @@ class MainActivity : ComponentActivity() {
                         Text(
                             "Tunnel log",
                             style = Linen.type.title,
-                            color = c.text,
+                            color = c.ink,
                             modifier = Modifier.weight(1f),
                         )
                         MiniChip("Copy", onClick = onCopy)
@@ -969,13 +982,13 @@ class MainActivity : ComponentActivity() {
         val c = Linen.colors
         Box(
             modifier = Modifier
-                .clip(RoundedCornerShape(LinenDimens.PillRadius))
-                .background(c.container)
+                .clip(RoundedCornerShape(EasyPanMetrics.pillRadius))
+                .background(c.accentContainer)
                 .clickable(role = Role.Button, onClick = onClick)
                 .padding(horizontal = 12.dp, vertical = 7.dp),
             contentAlignment = Alignment.Center,
         ) {
-            Text(label, style = Linen.type.label, color = c.primary, maxLines = 1)
+            Text(label, style = Linen.type.label, color = c.accent, maxLines = 1)
         }
     }
 
@@ -988,15 +1001,15 @@ class MainActivity : ComponentActivity() {
         val c = Linen.colors
         Button(
             onClick = onClick,
-            shape = RoundedCornerShape(LinenDimens.ButtonRadius),
+            shape = RoundedCornerShape(EasyPanMetrics.buttonRadius),
             colors = ButtonDefaults.buttonColors(
-                containerColor = if (running) c.recSoft else c.primary,
-                contentColor = if (running) c.rec else c.onPrimary,
+                containerColor = if (running) EasyPanDangerSoft else c.accent,
+                contentColor = if (running) c.danger else c.onAccent,
             ),
             contentPadding = PaddingValues(horizontal = 18.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(LinenDimens.ButtonHeight),
+                .height(EasyPanMetrics.buttonHeight),
         ) {
             Text(
                 if (running) "Disconnect" else "Connect",

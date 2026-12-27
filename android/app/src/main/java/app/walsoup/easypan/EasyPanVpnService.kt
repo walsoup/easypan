@@ -17,10 +17,12 @@ import android.os.SystemClock
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
+import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -86,6 +88,7 @@ class EasyPanVpnService : VpnService() {
         const val VPN_CLIENT_IP = "10.200.0.2"
         const val VPN_MTU = 1420
         private const val VPN_DNS_IP = "10.200.0.1"
+        private const val QUIC_PORT = 443
         private val VPN_CLIENT_IP_INT = (10 shl 24) or (200 shl 16) or 2
         private val VPN_DNS_IP_INT = (10 shl 24) or (200 shl 16) or 1
     }
@@ -375,7 +378,7 @@ class EasyPanVpnService : VpnService() {
                 }
             }
         }
-        startTunReader(tunIn)
+        startTunReader(tunIn, writeTun)
 
         var backoffMs = 1000L
         while (running.get()) {
@@ -435,7 +438,7 @@ class EasyPanVpnService : VpnService() {
     }
 
     /** Single lifetime TUN reader: dispatches to whichever Bluetooth session is live. */
-    private fun startTunReader(tunIn: FileInputStream) {
+    private fun startTunReader(tunIn: FileInputStream, writeTun: (ByteArray) -> Unit) {
         tunReaderThread = Thread({
             val buf = ByteArray(4096)
             try {
@@ -473,6 +476,14 @@ class EasyPanVpnService : VpnService() {
                                 val payloadOffset = ihl + 8
                                 val payloadLen = len - payloadOffset
                                 if (payloadLen > 0) {
+                                    if (dstPort == QUIC_PORT &&
+                                        (EasyPanPrefs.avoidQuic(this) || EasyPanPrefs.appSaver(this))
+                                    ) {
+                                        // QUIC skips split TCP: its ACKs and retransmits all cross
+                                        // Bluetooth. Refused, apps fall back to TCP right away.
+                                        writeTun(IpPacketUtils.buildPortUnreachable(buf, ihl))
+                                        continue
+                                    }
                                     lastTrafficMs.set(System.currentTimeMillis())
                                     if (dstPort == 53) {
                                         dnsOriginalServer[srcPort] = dstIp
@@ -512,10 +523,29 @@ class EasyPanVpnService : VpnService() {
     }
 
     private fun runSession(sock: BluetoothSocket, writeTun: (ByteArray) -> Unit) {
-        val btIn = DataInputStream(sock.inputStream)
+        // 64KB buffer drains Android's Bluetooth LocalSocket in bulk instead of
+        // two unbuffered syscalls per frame, preventing RFCOMM credit-window stalls.
+        val btIn = DataInputStream(BufferedInputStream(sock.inputStream, 65536))
         val writer = PriorityFrameWriter(sock.outputStream)
+        val inflaterPool = StreamInflaterPool()
         val sessionAlive = AtomicBoolean(true)
+        val benchActive = AtomicBoolean(false)
         val lastPongMs = AtomicLong(System.currentTimeMillis())
+        var benchThread: Thread? = null
+
+        // Raw link benchmark RX state (only mutated on this reader thread).
+        var benchDownId = 0
+        var benchDownBytes = 0L
+        var benchDownFrames = 0
+        var benchDownFirstNs = 0L
+
+        try {
+            EasyPanState.log(
+                "BT socket ready (type=${sock.connectionType}, " +
+                    "maxTx=${sock.maxTransmitPacketSize}, maxRx=${sock.maxReceivePacketSize})"
+            )
+        } catch (_: Exception) {
+        }
 
         fun killSession(reason: String) {
             if (sessionAlive.compareAndSet(true, false)) {
@@ -537,9 +567,20 @@ class EasyPanVpnService : VpnService() {
                 lastTrafficMs.set(System.currentTimeMillis())
                 writer.enqueue(type, streamId, payload, allowCompress = allowCompress)
             },
-            writeTun = writeTun
+            writeTun = writeTun,
+            onRxStreamDone = { streamId ->
+                inflaterPool.drop(streamId)
+            },
+            onStreamResetOrClosed = { streamId ->
+                writer.dropStream(streamId)
+                inflaterPool.drop(streamId)
+            }
         )
 
+        // Must precede the first TCP_OPEN: advertise credit pacing and streaming deflate.
+        // Old servers ignore unknown capability bits and never reply with TYPE_HELLO.
+        var sentAppSaver = EasyPanPrefs.appSaver(this)
+        writer.enqueue(EasyPanProtocol.TYPE_HELLO, 0, byteArrayOf(EasyPanProtocol.clientCaps(sentAppSaver)))
         val writerThread = Thread({ writer.runLoop() }, "easypan-bt-tx").apply { start() }
 
         currentTcpMgr = tcpMgr
@@ -557,19 +598,27 @@ class EasyPanVpnService : VpnService() {
                     break
                 }
                 val now = System.currentTimeMillis()
-                if (now - lastPongMs.get() > WATCHDOG_TIMEOUT_MS) {
+                if (!benchActive.get() && now - lastPongMs.get() > WATCHDOG_TIMEOUT_MS) {
                     killSession(
                         "Watchdog: no PONG for ${(now - lastPongMs.get()) / 1000}s; " +
                             "link looks dead, forcing reconnect."
                     )
                     break
                 }
-                val activeRecently = (now - lastTrafficMs.get()) < 15_000L
-                val interval = if (activeRecently) PING_ACTIVE_MS else PING_IDLE_MS
-                if (now - lastPingMs >= interval) {
-                    lastPingMs = now
-                    val p = ByteBuffer.allocate(8).putLong(now).array()
-                    writer.enqueue(EasyPanProtocol.TYPE_PING, 0, p, forcedTier = 0)
+                if (!benchActive.get()) {
+                    val activeRecently = (now - lastTrafficMs.get()) < 15_000L
+                    val interval = if (activeRecently) PING_ACTIVE_MS else PING_IDLE_MS
+                    if (now - lastPingMs >= interval) {
+                        lastPingMs = now
+                        val p = ByteBuffer.allocate(8).putLong(now).array()
+                        writer.enqueue(EasyPanProtocol.TYPE_PING, 0, p, forcedTier = 0)
+                    }
+                }
+                val appSaver = EasyPanPrefs.appSaver(this)
+                if (appSaver != sentAppSaver) {
+                    // Another HELLO flips it live; no reconnect needed.
+                    sentAppSaver = appSaver
+                    writer.enqueue(EasyPanProtocol.TYPE_HELLO, 0, byteArrayOf(EasyPanProtocol.clientCaps(appSaver)))
                 }
                 tcpMgr.cleanupIdle()
                 EasyPanState.update {
@@ -586,11 +635,33 @@ class EasyPanVpnService : VpnService() {
         // Current thread: Read frames from Bluetooth RFCOMM -> inject into TUN
         try {
             while (running.get() && sessionAlive.get()) {
-                val frame = EasyPanProtocol.readFrame(btIn)
+                val frame = try {
+                    EasyPanProtocol.readFrame(btIn, inflaterPool)
+                } catch (e: EasyPanProtocol.StreamCorruptException) {
+                    // Late data for a flow we closed, whose decoder is gone. Not corruption.
+                    if (!tcpMgr.hasFlow(e.streamId)) continue
+                    EasyPanState.log("Corrupt compressed frame on stream ${e.streamId} (${e.message}); resetting stream.")
+                    inflaterPool.drop(e.streamId)
+                    writer.dropStream(e.streamId)
+                    if (e.streamId != 0) {
+                        tcpMgr.handleRemoteClose(e.streamId, reset = true)
+                        writer.enqueue(EasyPanProtocol.TYPE_TCP_RESET, e.streamId, ByteArray(0), forcedTier = 0)
+                    }
+                    continue
+                }
                 rxBytes.addAndGet((EasyPanProtocol.HEADER_SIZE + frame.payload.size).toLong())
                 when (frame.type) {
+                    EasyPanProtocol.TYPE_HELLO -> {
+                        if (frame.payload.isNotEmpty() &&
+                            (frame.payload[0].toInt() and EasyPanProtocol.CAP_STREAM_DEFLATE.toInt()) != 0
+                        ) {
+                            writer.enableStreamDeflate()
+                        }
+                    }
                     EasyPanProtocol.TYPE_TCP_DATA -> {
-                        tcpMgr.handleRemoteData(frame.streamId, frame.payload)
+                        if (!tcpMgr.handleRemoteData(frame.streamId, frame.payload)) {
+                            inflaterPool.drop(frame.streamId)
+                        }
                     }
                     EasyPanProtocol.TYPE_TCP_CLOSE -> {
                         tcpMgr.handleRemoteClose(frame.streamId, reset = false)
@@ -630,6 +701,107 @@ class EasyPanVpnService : VpnService() {
                             writeTun(udpPkt)
                         }
                     }
+                    EasyPanProtocol.TYPE_PING -> {
+                        lastPongMs.set(System.currentTimeMillis())
+                        val pong = ByteArray(14)
+                        val copyLen = minOf(frame.payload.size, 8)
+                        System.arraycopy(frame.payload, 0, pong, 0, copyLen)
+                        writer.enqueue(EasyPanProtocol.TYPE_PONG, 0, pong, forcedTier = 0)
+                    }
+                    EasyPanProtocol.TYPE_BENCH_START -> {
+                        if (frame.payload.size >= 12) {
+                            lastPongMs.set(System.currentTimeMillis())
+                            val bb = ByteBuffer.wrap(frame.payload)
+                            val dir = bb.get().toInt() and 0xFF
+                            val benchFlags = bb.get().toInt()
+                            val chunkSize = (bb.short.toInt() and 0xFFFF).coerceIn(256, EasyPanProtocol.MAX_FRAME_PAYLOAD)
+                            val durationMs = (bb.int.toLong() and 0xFFFFFFFFL).coerceIn(500L, 25_000L)
+                            benchActive.set(true)
+                            if (dir == EasyPanProtocol.BENCH_DIR_DOWN) {
+                                benchDownId = frame.streamId
+                                benchDownBytes = 0L
+                                benchDownFrames = 0
+                                benchDownFirstNs = 0L
+                                EasyPanState.log("Raw bench DOWN (${durationMs / 1000}s, ${chunkSize}B chunks)...")
+                            } else if (dir == EasyPanProtocol.BENCH_DIR_UP) {
+                                val benchId = frame.streamId
+                                writer.flushWrites = benchFlags and EasyPanProtocol.BENCH_FLAG_NO_FLUSH == 0
+                                EasyPanState.log("Raw bench UP (${durationMs / 1000}s, ${chunkSize}B chunks)...")
+                                benchThread?.interrupt()
+                                benchThread = Thread({
+                                    try {
+                                        val rng = SecureRandom()
+                                        val ringCount = maxOf(4, minOf(16, (131_072 + chunkSize - 1) / chunkSize))
+                                        val ring = Array(ringCount) { ByteArray(chunkSize).also { rng.nextBytes(it) } }
+                                        val startNs = System.nanoTime()
+                                        val deadlineNs = startNs + durationMs * 1_000_000L
+                                        var sentBytes = 0L
+                                        var sentFrames = 0
+                                        while (running.get() && sessionAlive.get()) {
+                                            if (System.nanoTime() >= deadlineNs && sentFrames > 0) break
+                                            writer.waitForQueueSpace(16)
+                                            if (!running.get() || !sessionAlive.get()) break
+                                            writer.enqueue(
+                                                EasyPanProtocol.TYPE_BENCH_DATA,
+                                                benchId,
+                                                ring[sentFrames % ringCount],
+                                                forcedTier = 2,
+                                                allowCompress = false
+                                            )
+                                            sentBytes += chunkSize.toLong()
+                                            sentFrames++
+                                        }
+                                        val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                                        val donePayload = ByteBuffer.allocate(16)
+                                            .putLong(sentBytes)
+                                            .putInt(elapsedMs.toInt())
+                                            .putInt(sentFrames)
+                                            .array()
+                                        // Tier 2 ensures BENCH_DONE arrives strictly AFTER all queued BENCH_DATA.
+                                        writer.enqueue(EasyPanProtocol.TYPE_BENCH_DONE, benchId, donePayload, forcedTier = 2)
+                                        val mbps = (sentBytes * 8.0) / (elapsedMs * 1000.0)
+                                        EasyPanState.log("Raw bench UP done: ${String.format(Locale.US, "%.3f", mbps)} Mbps")
+                                    } finally {
+                                        writer.flushWrites = true
+                                        lastPongMs.set(System.currentTimeMillis())
+                                        benchActive.set(false)
+                                    }
+                                }, "easypan-bench-up").apply {
+                                    isDaemon = true
+                                    start()
+                                }
+                            }
+                        }
+                    }
+                    EasyPanProtocol.TYPE_BENCH_DATA -> {
+                        if (frame.streamId == benchDownId) {
+                            if (benchDownFirstNs == 0L) {
+                                benchDownFirstNs = System.nanoTime()
+                            }
+                            benchDownBytes += frame.payload.size.toLong()
+                            benchDownFrames++
+                            lastPongMs.set(System.currentTimeMillis())
+                        }
+                    }
+                    EasyPanProtocol.TYPE_BENCH_DONE -> {
+                        if (frame.streamId == benchDownId) {
+                            val elapsedMs = if (benchDownFirstNs != 0L) {
+                                ((System.nanoTime() - benchDownFirstNs) / 1_000_000L).coerceAtLeast(1L)
+                            } else {
+                                1L
+                            }
+                            val reply = ByteBuffer.allocate(16)
+                                .putLong(benchDownBytes)
+                                .putInt(elapsedMs.toInt())
+                                .putInt(benchDownFrames)
+                                .array()
+                            writer.enqueue(EasyPanProtocol.TYPE_BENCH_DONE, benchDownId, reply, forcedTier = 0)
+                            val mbps = (benchDownBytes * 8.0) / (elapsedMs * 1000.0)
+                            EasyPanState.log("Raw bench DOWN done: ${String.format(Locale.US, "%.3f", mbps)} Mbps")
+                            lastPongMs.set(System.currentTimeMillis())
+                            benchActive.set(false)
+                        }
+                    }
                     EasyPanProtocol.TYPE_PONG -> {
                         lastPongMs.set(System.currentTimeMillis())
                         if (frame.payload.size >= 14) {
@@ -664,8 +836,10 @@ class EasyPanVpnService : VpnService() {
             if (currentTcpMgr === tcpMgr) currentTcpMgr = null
             if (currentWriter === writer) currentWriter = null
             writer.close()
+            inflaterPool.closeAll()
             tcpMgr.clearAll()
             pingThread.interrupt()
+            benchThread?.interrupt()
             try {
                 sock.close()
             } catch (_: Exception) {

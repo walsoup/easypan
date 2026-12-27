@@ -37,8 +37,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.walsoup.linen.GroupLabel
 import com.walsoup.linen.Linen
-import com.walsoup.linen.LinenDimens
 import com.walsoup.linen.Pill
+import com.walsoup.linen.PillStyle
 import com.walsoup.linen.ScreenMargin
 import com.walsoup.linen.SettingLine
 import com.walsoup.linen.SwitchLine
@@ -54,6 +54,10 @@ fun SettingsScreen(
     onThemeChange: (String) -> Unit,
     autoReconnect: Boolean,
     onAutoReconnectChange: (Boolean) -> Unit,
+    avoidQuic: Boolean,
+    onAvoidQuicChange: (Boolean) -> Unit,
+    appSaver: Boolean,
+    onAppSaverChange: (Boolean) -> Unit,
     detailedNotification: Boolean,
     onDetailedNotificationChange: (Boolean) -> Unit,
     appVersion: String,
@@ -67,7 +71,7 @@ fun SettingsScreen(
     Column(
         Modifier
             .fillMaxSize()
-            .background(Linen.colors.bg)
+            .background(Linen.colors.ground)
             .statusBarsPadding()
             .navigationBarsPadding()
             .padding(start = ScreenMargin, end = ScreenMargin, top = 12.dp, bottom = 16.dp)
@@ -77,15 +81,15 @@ fun SettingsScreen(
             Icon(
                 Icons.AutoMirrored.Filled.ArrowBack,
                 contentDescription = "Back",
-                tint = Linen.colors.text,
+                tint = Linen.colors.ink,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(LinenDimens.PillRadius))
+                    .clip(RoundedCornerShape(EasyPanMetrics.pillRadius))
                     .clickable(role = Role.Button, onClick = onBack)
                     .padding(8.dp)
                     .size(22.dp),
             )
             Spacer(Modifier.width(12.dp))
-            Text("Settings", style = Linen.type.title, color = Linen.colors.text)
+            Text("Settings", style = Linen.type.title, color = Linen.colors.ink)
         }
 
         GroupLabel("Appearance")
@@ -101,6 +105,18 @@ fun SettingsScreen(
             subtitle = "Keep retrying the Bluetooth link when it drops",
             checked = autoReconnect,
             onCheckedChange = onAutoReconnectChange,
+        )
+        SwitchLine(
+            label = "Avoid QUIC",
+            subtitle = "Faster over Bluetooth. Turn off if an app needs UDP port 443",
+            checked = avoidQuic,
+            onCheckedChange = onAvoidQuicChange,
+        )
+        SwitchLine(
+            label = "App saver",
+            subtitle = "Holds YouTube, X and Instagram video back so the rest stays quick. Lower video quality",
+            checked = appSaver,
+            onCheckedChange = onAppSaverChange,
         )
         SwitchLine(
             label = "Detailed notification",
@@ -132,7 +148,7 @@ fun SettingsScreen(
         Text(
             "Made for one laptop and one phone.",
             style = Linen.type.caption,
-            color = Linen.colors.muted,
+            color = Linen.colors.inkSubtle,
         )
     }
 
@@ -147,7 +163,14 @@ private fun ThemePill(
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Pill(text = label, selected = current == value, onClick = { onSelect(value) }, modifier = modifier)
+    Pill(
+        text = label,
+        selected = current == value,
+        onClick = { onSelect(value) },
+        modifier = modifier,
+        style = PillStyle.Tinted,
+        showCheck = true,
+    )
 }
 
 private enum class Doc { License, Terms }
@@ -159,7 +182,7 @@ private fun DocDialog(doc: Doc, onDismiss: () -> Unit) {
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        val shape = RoundedCornerShape(LinenDimens.CardRadius)
+        val shape = RoundedCornerShape(EasyPanMetrics.cardRadius)
         Box(
             Modifier
                 .fillMaxWidth()
@@ -173,25 +196,25 @@ private fun DocDialog(doc: Doc, onDismiss: () -> Unit) {
                     Text(
                         if (doc == Doc.License) "License" else "Terms of service",
                         style = Linen.type.title,
-                        color = c.text,
+                        color = c.ink,
                         modifier = Modifier.weight(1f),
                     )
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(LinenDimens.PillRadius))
-                            .background(c.container)
+                            .clip(RoundedCornerShape(EasyPanMetrics.pillRadius))
+                            .background(c.accentContainer)
                             .clickable(role = Role.Button, onClick = onDismiss)
                             .padding(horizontal = 12.dp, vertical = 7.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text("Close", style = Linen.type.label, color = c.primary)
+                        Text("Close", style = Linen.type.label, color = c.accent)
                     }
                 }
                 Spacer(Modifier.height(8.dp))
                 Text(
                     if (doc == Doc.License) MIT_TEXT else TERMS_TEXT,
                     style = Linen.type.bodySecondary,
-                    color = c.textSecondary,
+                    color = c.inkMuted,
                     modifier = Modifier
                         .heightIn(max = 400.dp)
                         .verticalScroll(rememberScrollState()),

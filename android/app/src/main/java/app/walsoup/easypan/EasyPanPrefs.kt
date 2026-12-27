@@ -13,6 +13,8 @@ object EasyPanPrefs {
     private const val KEY_AUTO_RECONNECT = "auto_reconnect"
     private const val KEY_DETAILED_NOTIFICATION = "detailed_notification"
     private const val KEY_LAST_MAC = "last_mac"
+    private const val KEY_AVOID_QUIC = "avoid_quic"
+    private const val KEY_APP_SAVER = "app_saver"
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
@@ -35,6 +37,20 @@ object EasyPanPrefs {
 
     fun setDetailedNotification(ctx: Context, value: Boolean) {
         prefs(ctx).edit().putBoolean(KEY_DETAILED_NOTIFICATION, value).apply()
+    }
+
+    fun avoidQuic(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_AVOID_QUIC, true)
+
+    fun setAvoidQuic(ctx: Context, value: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_AVOID_QUIC, value).apply()
+    }
+
+    fun appSaver(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_APP_SAVER, false)
+
+    fun setAppSaver(ctx: Context, value: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_APP_SAVER, value).apply()
     }
 
     fun lastMac(ctx: Context): String? = prefs(ctx).getString(KEY_LAST_MAC, null)

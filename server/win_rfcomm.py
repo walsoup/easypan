@@ -19,7 +19,7 @@ import struct
 import sys
 import uuid
 from ctypes import wintypes
-from typing import Callable, Optional
+from typing import Callable, Dict, Optional
 
 NS_BTH = 16
 BTH_SDP_VERSION = 1
@@ -27,6 +27,16 @@ RNRSERVICE_REGISTER = 0
 RNRSERVICE_DELETE = 2
 _WSAENETDOWN = 10050
 _WSAEADDRINUSE = 10048
+
+# Winsock RFCOMM options (Windows 11 SDK ws2bth.h)
+SOL_RFCOMM = 0x0003
+SO_BTH_MTU = 0x80000007
+SO_BTH_MTU_MAX = 0x80000008
+SO_BTH_MTU_MIN = 0x8000000A
+_SO_BTH_MTU_S32 = ctypes.c_int(SO_BTH_MTU).value  # Python setsockopt/getsockopt takes signed C int
+# 3-DH5 (1021B ACL) - L2CAP hdr (4B) - RFCOMM hdr+credit (6B) = 1011B
+RFCOMM_MAX_MTU = 1011
+DEFAULT_BT_SOCKBUF = 0  # OS default (64 KB); bigger only adds lag behind the priority queue
 
 # Serial Port Profile, L2CAP, RFCOMM, public browse group. Same IDs BlueZ publishes.
 _UUID_SPP = 0x1101
@@ -220,18 +230,65 @@ def _bind_error(exc: OSError, channel: int) -> OSError:
     return exc
 
 
+def configure_rfcomm_socket(
+    sock: socket.socket,
+    *,
+    mtu: int = RFCOMM_MAX_MTU,
+    sockbuf: int = DEFAULT_BT_SOCKBUF,
+    set_mtu: bool = True,
+) -> Dict[str, int]:
+    """Tune a Windows RFCOMM socket's kernel buffers and requested MTU, then query actuals."""
+    info: Dict[str, int] = {}
+    if sockbuf > 0:
+        for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, opt, int(sockbuf))
+            except OSError:
+                pass
+    is_bt = sys.platform == "win32" and sock.family == getattr(socket, "AF_BLUETOOTH", -1)
+    if set_mtu and mtu > 0 and is_bt:
+        try:
+            sock.setsockopt(SOL_RFCOMM, _SO_BTH_MTU_S32, struct.pack("<I", int(mtu)))
+        except OSError:
+            pass
+    for key, opt in (("so_sndbuf", socket.SO_SNDBUF), ("so_rcvbuf", socket.SO_RCVBUF)):
+        try:
+            info[key] = int(sock.getsockopt(socket.SOL_SOCKET, opt))
+        except OSError:
+            pass
+    if is_bt:
+        try:
+            raw = sock.getsockopt(SOL_RFCOMM, _SO_BTH_MTU_S32, 4)
+            info["so_bth_mtu"] = int(struct.unpack("<I", raw)[0])
+        except OSError:
+            pass
+    return info
+
+
 class RfcommListener:
     """One listening RFCOMM socket plus the SDP record that points at it."""
 
-    def __init__(self, service_uuid: str, channel: int, service_name: str = "EasyPan Tunnel") -> None:
+    def __init__(
+        self,
+        service_uuid: str,
+        channel: int,
+        service_name: str = "EasyPan Tunnel",
+        *,
+        mtu: int = RFCOMM_MAX_MTU,
+        sockbuf: int = DEFAULT_BT_SOCKBUF,
+    ) -> None:
         if sys.platform != "win32":
             raise OSError("The Windows RFCOMM listener only runs on Windows")
         self.service_uuid = service_uuid
         self.channel = channel
         self.service_name = service_name
+        self.requested_mtu = int(mtu)
+        self.requested_sockbuf = int(sockbuf)
         self.local_address = ""
         self.bound_channel = channel
         self.sdp_error: Optional[BaseException] = None
+        self.listener_sock_info: Dict[str, int] = {}
+        self.last_client_sock_info: Dict[str, int] = {}
         self._sock: Optional[socket.socket] = None
         self._record = b""
         self._sdp_handle = 0
@@ -243,6 +300,12 @@ class RfcommListener:
     def start(self) -> None:
         sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
         try:
+            self.listener_sock_info = configure_rfcomm_socket(
+                sock,
+                mtu=self.requested_mtu,
+                sockbuf=self.requested_sockbuf,
+                set_mtu=self.requested_mtu > 0,
+            )
             sock.bind((socket.BDADDR_ANY, self.channel))
             sock.listen(1)
         except OSError as exc:
@@ -272,6 +335,13 @@ class RfcommListener:
                 if self._closed:
                     return
                 raise
+            # Negotiated MTU is already finalized at accept(); enlarge buffers and query actual MTU.
+            self.last_client_sock_info = configure_rfcomm_socket(
+                client,
+                mtu=0,
+                sockbuf=self.requested_sockbuf,
+                set_mtu=False,
+            )
             peer = addr[0] if isinstance(addr, tuple) and addr else str(addr)
             on_client(client, peer)
 

@@ -3,6 +3,7 @@ package app.walsoup.easypan
 import java.nio.ByteBuffer
 
 object IpPacketUtils {
+    const val PROTO_ICMP = 1
     const val PROTO_TCP = 6
     const val PROTO_UDP = 17
 
@@ -129,6 +130,22 @@ object IpPacketUtils {
         pkt[ipHeaderLen + 16] = ((tcpSum ushr 8) and 0xFF).toByte()
         pkt[ipHeaderLen + 17] = (tcpSum and 0xFF).toByte()
 
+        return pkt
+    }
+
+    /** ICMP "port unreachable" for a UDP packet, so its sender gives up at once (RFC 792). */
+    fun buildPortUnreachable(packet: ByteArray, ipHeaderLen: Int): ByteArray {
+        val quoted = ipHeaderLen + 8 // The offending IP header plus its UDP header.
+        val pkt = ByteArray(20 + 8 + quoted)
+        val bb = ByteBuffer.wrap(pkt)
+        bb.put(0x45.toByte()).put(0).putShort(pkt.size.toShort())
+        bb.putInt(0) // ID, flags
+        bb.put(64.toByte()).put(PROTO_ICMP.toByte()).putShort(0)
+        bb.put(packet, 16, 4).put(packet, 12, 4) // Reply from the destination to the source.
+        bb.put(3).put(3).putShort(0).putInt(0) // Destination unreachable, port unreachable.
+        bb.put(packet, 0, quoted)
+        bb.putShort(10, ipChecksum(pkt, 0, 20).toShort())
+        bb.putShort(22, ipChecksum(pkt, 20, pkt.size - 20).toShort())
         return pkt
     }
 

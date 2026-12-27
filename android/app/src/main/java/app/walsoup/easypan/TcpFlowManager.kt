@@ -18,12 +18,16 @@ import kotlin.random.Random
  */
 class TcpFlowManager(
     private val sendFrame: (type: Byte, streamId: Int, payload: ByteArray, allowCompress: Boolean) -> Unit,
-    private val writeTun: (ByteArray) -> Unit
+    private val writeTun: (ByteArray) -> Unit,
+    private val onRxStreamDone: (streamId: Int) -> Unit = {},
+    private val onStreamResetOrClosed: (streamId: Int) -> Unit = {}
 ) {
     companion object {
         private const val MAX_SEGMENT_SIZE = 1360
         private const val MAX_IN_FLIGHT = 49152
         private const val MAX_PENDING_BYTES = 1_048_576
+        /** Report consumption this often; well under the server's 512KB stream window. */
+        private const val CREDIT_STEP = 65_536
         private const val IDLE_TIMEOUT_MS = 300_000L
     }
 
@@ -40,6 +44,7 @@ class TcpFlowManager(
         var clientWindow: Int = 65535,
         val pendingOut: ArrayDeque<PendingChunk> = ArrayDeque(),
         var pendingBytes: Int = 0,
+        var unreportedBytes: Int = 0,
         var remoteFinPending: Boolean = false,
         var remoteFinSent: Boolean = false,
         @Volatile var lastActiveMs: Long = System.currentTimeMillis(),
@@ -52,6 +57,8 @@ class TcpFlowManager(
 
     val activeCount: Int
         get() = flowsById.size
+
+    fun hasFlow(streamId: Int): Boolean = flowsById.containsKey(streamId)
 
     fun handleTunTcpPacket(
         packet: ByteArray,
@@ -89,6 +96,7 @@ class TcpFlowManager(
                     existing.pendingOut.clear()
                 }
                 sendFrame(EasyPanProtocol.TYPE_TCP_RESET, existing.id, ByteArray(0), false)
+                onStreamResetOrClosed(existing.id)
             }
             return
         }
@@ -215,6 +223,7 @@ class TcpFlowManager(
                 if (flow.remoteFinSent) {
                     flowsByKey.remove(key)
                     flowsById.remove(flow.id)
+                    onStreamResetOrClosed(flow.id)
                 }
             }
         }
@@ -223,10 +232,11 @@ class TcpFlowManager(
     /**
      * Non-blocking: enqueues remote bytes and immediately flushes whatever fits
      * in Android's current TCP receive window. Never blocks the Bluetooth RX thread.
+     * Returns false when the flow does not exist or was reset due to buffer overflow.
      */
-    fun handleRemoteData(streamId: Int, data: ByteArray) {
-        if (data.isEmpty()) return
-        val flow = flowsById[streamId] ?: return
+    fun handleRemoteData(streamId: Int, data: ByteArray): Boolean {
+        if (data.isEmpty()) return flowsById.containsKey(streamId)
+        val flow = flowsById[streamId] ?: return false
         synchronized(flow) {
             flow.lastActiveMs = System.currentTimeMillis()
             flow.pendingOut.addLast(PendingChunk(data, 0))
@@ -249,9 +259,11 @@ class TcpFlowManager(
                 )
                 writeTun(rst)
                 sendFrame(EasyPanProtocol.TYPE_TCP_RESET, streamId, ByteArray(0), false)
-                return
+                onStreamResetOrClosed(streamId)
+                return false
             }
             flushFlowLocked(flow)
+            return true
         }
     }
 
@@ -289,11 +301,18 @@ class TcpFlowManager(
             flow.serverNextSeq = (flow.serverNextSeq + chunk.toLong()) and 0xFFFFFFFFL
             writeTun(pkt)
             flow.pendingBytes -= chunk
+            flow.unreportedBytes += chunk
 
             head.offset += chunk
             if (head.offset >= head.data.size) {
                 flow.pendingOut.pollFirst()
             }
+        }
+
+        if (flow.unreportedBytes >= CREDIT_STEP) {
+            val credit = ByteBuffer.allocate(4).putInt(flow.unreportedBytes).array()
+            flow.unreportedBytes = 0
+            sendFrame(EasyPanProtocol.TYPE_TCP_ACK_WIN, flow.id, credit, false)
         }
 
         if (flow.pendingOut.isEmpty() && flow.remoteFinPending && !flow.remoteFinSent) {
@@ -312,12 +331,17 @@ class TcpFlowManager(
             if (flow.localClosed) {
                 flowsByKey.remove(flow.key)
                 flowsById.remove(flow.id)
+                onStreamResetOrClosed(flow.id)
             }
         }
     }
 
     fun handleRemoteClose(streamId: Int, reset: Boolean) {
-        val flow = flowsById[streamId] ?: return
+        val flow = flowsById[streamId]
+        if (flow == null) {
+            if (reset) onStreamResetOrClosed(streamId) else onRxStreamDone(streamId)
+            return
+        }
         synchronized(flow) {
             if (reset) {
                 flowsByKey.remove(flow.key)
@@ -333,8 +357,10 @@ class TcpFlowManager(
                     flags = IpPacketUtils.TCP_RST or IpPacketUtils.TCP_ACK
                 )
                 writeTun(rst)
+                onStreamResetOrClosed(streamId)
             } else {
                 flow.remoteFinPending = true
+                onRxStreamDone(streamId)
                 flushFlowLocked(flow)
             }
         }
@@ -343,10 +369,20 @@ class TcpFlowManager(
     fun cleanupIdle() {
         val now = System.currentTimeMillis()
         for ((id, flow) in flowsById) {
-            if (now - flow.lastActiveMs > IDLE_TIMEOUT_MS) {
-                flowsById.remove(id)
-                flowsByKey.remove(flow.key)
+            if (now - flow.lastActiveMs <= IDLE_TIMEOUT_MS) continue
+            val expired = synchronized(flow) {
+                if (now - flow.lastActiveMs > IDLE_TIMEOUT_MS && flowsById.remove(id, flow)) {
+                    flowsByKey.remove(flow.key, flow)
+                    flow.localClosed = true
+                    flow.pendingOut.clear()
+                    true
+                } else {
+                    false
+                }
+            }
+            if (expired) {
                 sendFrame(EasyPanProtocol.TYPE_TCP_CLOSE, id, ByteArray(0), false)
+                onStreamResetOrClosed(id)
             }
         }
     }
