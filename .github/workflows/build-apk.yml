@@ -19,10 +19,12 @@ jobs:
         with:
           python-version: "3.13"
       # The runner's Edge refuses to start until its sandbox helper is setuid root.
-      - name: Fix Edge sandbox permissions
+      # Its first start takes 15+ s, longer than the test allows, so do that here.
+      - name: Prepare Edge
         run: |
           sudo chown root:root /opt/microsoft/msedge/msedge-sandbox
           sudo chmod 4755 /opt/microsoft/msedge/msedge-sandbox
+          timeout 90 microsoft-edge --headless=new --disable-gpu --no-first-run --user-data-dir="$(mktemp -d)" --dump-dom about:blank
       - name: Run server tests
         working-directory: server
         run: python -m unittest discover -p "test_*.py"
