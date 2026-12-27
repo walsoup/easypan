@@ -18,6 +18,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      # The runner's Edge refuses to start until its sandbox helper is setuid root.
+      - name: Fix Edge sandbox permissions
+        run: |
+          sudo chown root:root /opt/microsoft/msedge/msedge-sandbox
+          sudo chmod 4755 /opt/microsoft/msedge/msedge-sandbox
       - name: Run server tests
         working-directory: server
         run: python -m unittest discover -p "test_*.py"
