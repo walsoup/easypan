@@ -3,6 +3,7 @@ name: Build APK
 on:
   push:
     tags: ["v*"]
+  pull_request: {}
   workflow_dispatch: {}
 
 # Needed so the release step can upload the APK with the default token.
@@ -10,6 +11,17 @@ permissions:
   contents: write
 
 jobs:
+  server-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Run server tests
+        working-directory: server
+        run: python -m unittest discover -p "test_*.py"
+
   debug:
     runs-on: ubuntu-latest
     steps:
@@ -25,31 +37,34 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           # NOTE: the action's default package list includes the long-removed
-          # 'tools' package and fails; list exactly what AGP needs instead.
-          # Licenses are accepted by the action itself.
-          packages: platform-tools platforms;android-37 build-tools;36.0.0
+          # 'tools' package and fails. Gradle downloads the platform and build
+          # tools it needs; the action accepts the licenses.
+          packages: platform-tools
 
       - name: Build debug APK
         working-directory: android
-        run: ./gradlew :app:assembleDebug --no-daemon
+        run: |
+          ./gradlew :app:assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk ../easypan.apk
 
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: easypan-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: easypan.apk
 
       - name: Attach debug APK to release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: android/app/build/outputs/apk/debug/app-debug.apk
+          files: easypan.apk
 
   release:
     # Signed release APK. Skipped when the keystore secret is absent (e.g. forks);
     # the debug APK above still builds. (The secrets check lives in a step: the
     # secrets context is not allowed in job-level if.)
-    if: startsWith(github.ref, 'refs/tags/v')
+    # A manual run builds it too, as an artifact, to check signing before tagging.
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -64,9 +79,9 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           # NOTE: the action's default package list includes the long-removed
-          # 'tools' package and fails; list exactly what AGP needs instead.
-          # Licenses are accepted by the action itself.
-          packages: platform-tools platforms;android-37 build-tools;36.0.0
+          # 'tools' package and fails. Gradle downloads the platform and build
+          # tools it needs; the action accepts the licenses.
+          packages: platform-tools
 
       - name: Check for keystore secret
         id: keystore
@@ -88,15 +103,24 @@ jobs:
       - name: Build signed release APK
         if: steps.keystore.outputs.present == 'true'
         working-directory: android
-        run: ./gradlew :app:assembleRelease --no-daemon
+        run: |
+          ./gradlew :app:assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk ../easypan-release.apk
         env:
           EASYPAN_KEYSTORE_FILE: /tmp/easypan.jks
           EASYPAN_KEYSTORE_PASSWORD: ${{ secrets.EASYPAN_KEYSTORE_PASSWORD }}
           EASYPAN_KEY_ALIAS: ${{ secrets.EASYPAN_KEY_ALIAS }}
           EASYPAN_KEY_PASSWORD: ${{ secrets.EASYPAN_KEY_PASSWORD }}
 
-      - name: Attach release APK to release
+      - name: Upload release APK artifact
         if: steps.keystore.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: easypan-release-apk
+          path: easypan-release.apk
+
+      - name: Attach release APK to release
+        if: steps.keystore.outputs.present == 'true' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: android/app/build/outputs/apk/release/app-release.apk
+          files: easypan-release.apk
